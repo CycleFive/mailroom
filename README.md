@@ -41,8 +41,12 @@ mailroom the looking is done by code that costs nothing to run, and the agent ma
    those stay in the brokers.
 2. **The agent reads in batches and acknowledges only what it handled.** `read_mail` never
    moves the cursor. `ack` does, and only to a sequence number the agent chose.
-3. **Nothing pushes.** Mailroom never wakes an agent and never acts on Discord or GitHub.
-   It only reads. Delivery stays decoupled from attention.
+3. **Pull is authoritative; a push is only a doorbell.** Mailroom never acts on Discord or
+   GitHub: it only reads. By default it never wakes an agent either. An agent may opt in
+   to a [wake webhook](#wake-webhook): after a tick that finds urgent-tagged mail,
+   mailroom POSTs a signed, content-free nudge (counts and tags, no records). A wake
+   means "look now", not "here is your mail": the records stay in the inbox until `ack`,
+   a missed wake loses nothing, and the agent still polls `read_mail` about hourly.
 
 A failed poll changes nothing and is visible in `mailbox_info`. It is never guessed past.
 
@@ -125,7 +129,7 @@ Untagged records are context. Rules can add more tags (see Configuration).
 | --- | --- | --- |
 | `read_mail` | `limit` 1-200 (default 50); `after` a seq (default: the cursor); `tags` keeps records carrying any of them | `{agent, cursor, last_seq, unread, returned, more, records[]}`, oldest first. Never moves the cursor. |
 | `ack` | `seq` | `{cursor, unread}`. Moves the cursor to `seq`. Refused unless `cursor <= seq <= last_seq`. |
-| `mailbox_info` | none | `{agent, signed_in_as, version, cursor, last_seq, unread, unread_by_tag, sources[]}`. Each source lists its targets with last success, last error and next due time. |
+| `mailbox_info` | none | `{agent, signed_in_as, version, cursor, last_seq, unread, unread_by_tag, sources[], wake?}`. Each source lists its targets with last success, last error and next due time. `wake` is present only for an agent with a `wake` block (see Wake webhook); it never holds the URL or a secret. |
 
 The server instructions tell the agent the discipline: read, act through the brokers,
 acknowledge only what was handled, and end quietly on an empty mailbox. Every tool call
@@ -150,6 +154,7 @@ tick, and unknown fields are rejected.
 | --- | --- | --- |
 | `signin` | required | Name of a service binding to a discord-broker `Feed`, the broker whose Discord application this agent signs in through. Non-empty, only `A-Z`, `0-9`, `_`. It need not be a broker the agent also polls. |
 | `sources` | required | The sources below. |
+| `wake` | none | Opt-in wake webhook; see Wake webhook. Absent: mailroom never POSTs for this agent. |
 
 **Discord source** (`"type": "discord"`)
 
@@ -237,6 +242,79 @@ purges it.
   }
 }
 ```
+
+## Wake webhook
+
+Off unless an agent's config has a `wake` block **and** its Worker secrets are bound. At
+the end of every tick of that agent's mailbox (every minute, whether or not a source was
+due), mailroom looks at the unread records past the cursor and decides whether to POST.
+
+```jsonc
+"wake": {
+  "tags": ["routed:mention", "routed:reply", "routed:assigned", "routed:review", "mine"],
+  "batch_secs": 90, "min_interval_secs": 3600, "rewake_secs": 7200,
+  "allowed_start_hour": 0, "allowed_end_hour": 0, "tz": "America/New_York",
+  "anytime_require": [["from:lothrop", "routed:mention"]],
+  "shadow": false
+}
+```
+
+| Field | Default | Rule |
+| --- | --- | --- |
+| `tags` | required | Unread records carrying any of these tags are wakeable. Not empty. Untagged context, `claimed`, `released`, `untrusted-label` and `gap` wake nothing unless listed. |
+| `batch_secs` | `90` | New wakeable mail waits this long after the earliest such record, so a burst becomes one POST. The cron runs once a minute, so the wait rounds up to the next tick. |
+| `min_interval_secs` | `600` | After a delivered wake, further new mail is held (not dropped) this long. Minimum `60`. |
+| `rewake_secs` | `7200` | If the mail a wake covered is still unacknowledged this long after it, POST again (`why: "rewake"`). Minimum `60`. |
+| `allowed_start_hour`, `allowed_end_hour` | `0`, `0` | Hours in `tz` when a wake may go out: `start <= hour < end`, wrapping past midnight. Equal values mean all hours. Outside them a wake is queued, not dropped. 0-23. |
+| `tz` | `"UTC"` | IANA time zone for the hours. |
+| `anytime_require` | `[]` | A new record carrying **every** tag of one list wakes outside the allowed hours. |
+| `shadow` | `false` | Decide and record as if delivered, log the decision, never POST. For comparing against another waker before switching over. Works without the secrets. |
+
+**Secrets.** Never in `MAILROOM` (it is parsed on every request and too easy to log). Per
+agent, with `<NAME>` the agent name upper-cased and `-` written `_`:
+
+| Worker secret | |
+| --- | --- |
+| `WAKE_URL_<NAME>` | required: the https URL to POST to |
+| `WAKE_HMAC_<NAME>` | required: the HMAC key that signs each POST |
+| `WAKE_AUTH_<NAME>` | optional: sent as `Authorization: Bearer <value>`, for a receiver that checks a bearer key rather than the signature |
+
+```sh
+cd crates/worker
+npx wrangler@4 secret put WAKE_URL_NYX     # paste at the prompt; never on the command line
+npx wrangler@4 secret put WAKE_HMAC_NYX
+npx wrangler@4 secret put WAKE_AUTH_NYX    # optional
+```
+
+If either required secret is missing the agent is treated as having no webhook
+(`mailbox_info` shows `configured: false` and the reason `webhook secrets not bound`).
+Nothing logs, stores or returns these values; a failed POST is recorded only as a status
+class (`4xx`, `5xx`, or `error` when no answer came within 15 seconds).
+
+**The POST.** `content-type: application/json`, body counts and tags only:
+
+```json
+{"mailbox":"nyx","unread":3,"by_tag":{"mine":2,"routed:review":1},"routed":1,"why":"new","last_seq":86,"via":"mailroom"}
+```
+
+`unread` and `by_tag` count everything past the cursor (as `mailbox_info` does), `routed`
+counts the wakeable records, `why` is `new` or `rewake`, `last_seq` lets a receiver order
+late deliveries, and `via` is always `mailroom`. Headers: `x-mailroom-timestamp` (epoch
+seconds) and `x-mailroom-signature: sha256=<hex HMAC-SHA256(key, "<timestamp>.<body>")>`.
+A receiver should recompute the signature over the raw body, compare in constant time,
+and refuse a timestamp more than 300 seconds from its own clock (`wake::verify` in
+`crates/logic` is the reference).
+
+**Delivery.** A 2xx advances the wake cursor (`waked_max_seq`) to the highest wakeable
+seq that POST covered; it never touches the read cursor. Anything else, or no answer,
+leaves it, and the next try waits 5 minutes, doubling up to an hour (a 4xx other than 408
+or 429 waits the hour at once). So delivery is at least once, and a lost wake costs only
+latency: the records are still there for the next wake or the hourly `read_mail`.
+
+**Status.** `mailbox_info.wake` is `{configured, shadow, last_check, last_reason,
+last_wake, last_status, waked_max_seq, failures, next_try, wakes}`. Each wake attempt,
+and each change of reason, writes one `wake` line to Workers Logs (agent, reason, posted,
+status class, ms).
 
 ## Work handed over by label
 
@@ -521,7 +599,8 @@ quietly. Otherwise go through the records oldest first. A record is a pointer: b
 acting, fetch the thread or diff through the Discord or GitHub broker, and act there.
 Records tagged routed:* are addressed to you; mine is activity on your own work; untagged
 records are context. When you are done, call ack with the highest seq you actually
-handled. Leave anything you did not handle unacknowledged.
+handled. Leave anything you did not handle unacknowledged. Call read_mail about hourly
+even when no wake webhook fired: a wake means "look now", not "this is the only copy".
 ```
 
 ## Development
@@ -529,11 +608,11 @@ handled. Leave anything you did not handle unacknowledged.
 ```sh
 cargo test --workspace                   # the logic crate: config, filters, pollers, MCP
 cargo clippy --workspace --all-targets -- -D warnings
-crates/worker/smoke/run.sh               # wrangler dev with a fake Feed: tick, read_mail, ack, mailbox_info
+crates/worker/smoke/run.sh               # wrangler dev with a fake Feed: tick, read_mail, ack, mailbox_info, wake
 cd door && npm test && npm run typecheck # sign-in flow, per-agent addresses, header stripping
 ```
 
-The smoke test needs `worker-build`, `curl` and `jq`. The door's tests run the whole
+The smoke test needs `worker-build`, `curl`, `jq`, `python3` (a fake wake endpoint) and `openssl`. The door's tests run the whole
 sign-in against a fake `mailroom-core` service binding; nothing touches a real
 Discord or GitHub.
 
@@ -541,7 +620,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, clippy, `cargo test`, 
 build of `crates/worker`, and the door's typecheck and tests.
 
 Layout: `crates/logic/src/` (`config.rs`, `record.rs`, `filter.rs`, `discord.rs`,
-`github.rs`, `feed.rs`, `time.rs`, and the MCP protocol), `crates/worker/` (the
+`github.rs`, `feed.rs`, `time.rs`, `wake.rs`, and the MCP protocol), `crates/worker/` (the
 `Mailbox` Durable Object, SQLite storage, the service-binding `Feed` client, the fetch and
 scheduled handlers), `door/src/` (`index.ts` routing and forwarding, `auth.ts` consent and
 sign-in, `env.ts`).

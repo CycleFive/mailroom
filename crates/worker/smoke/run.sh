@@ -17,6 +17,26 @@ fi
 
 fail() { echo "smoke: FAIL: $*" >&2; echo "--- wrangler log ---" >&2; tail -n 40 "$log" >&2; exit 1; }
 
+# A fake wake endpoint: /ok answers 204, /fail answers 503; every POST is appended to $sink_log.
+sink_port=8798
+sink_log="$(mktemp)"
+python3 - "$sink_port" "$sink_log" <<'PY' &
+import http.server, json, sys
+port, out = int(sys.argv[1]), sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0))).decode()
+        rec = {"path": self.path, "body": body,
+               "ts": self.headers.get("x-mailroom-timestamp"),
+               "sig": self.headers.get("x-mailroom-signature"),
+               "auth": self.headers.get("authorization")}
+        with open(out, "a") as f: f.write(json.dumps(rec) + "\n")
+        self.send_response(204 if self.path == "/ok" else 503); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+sink_pid=$!
+
 cd "$here"
 "${wrangler[@]}" dev -c wrangler.core.jsonc -c wrangler.feed.jsonc \
   --test-scheduled --port "$port" --local --persist-to "$state" >"$log" 2>&1 &
@@ -31,7 +51,9 @@ cleanup() {
   }
   kill_tree "$pid"
   wait "$pid" 2>/dev/null || true
-  rm -rf "$log" "$state"
+  kill "$sink_pid" 2>/dev/null || true
+  wait "$sink_pid" 2>/dev/null || true
+  rm -rf "$log" "$state" "$sink_log"
 }
 trap cleanup EXIT
 
@@ -62,7 +84,7 @@ tick() { curl -fsS --max-time 60 "$base/__scheduled?cron=*+*+*+*+*" >/dev/null |
 
 # 1. agents
 agents="$(curl -sS --max-time 20 "$base/agents" | jq -c '.agents' 2>&1)" || agents="(request failed)"
-[ "$agents" = '["alpha","beta","gamma"]' ] || fail "GET /agents gave $agents"
+[ "$agents" = '["alpha","beta","delta","epsilon","gamma"]' ] || fail "GET /agents gave $agents"
 
 # 2. first contact records nothing
 tick
@@ -137,5 +159,46 @@ signin_get '?agent=gamma'
 [ "$status" = 500 ] && [[ "$resp" == *"is not bound"* ]] || fail "signin/client unbound gave $status $resp"
 signin_post '{"agent":"gamma","code":"good","redirect_uri":"https://door/callback"}'
 [ "$status" = 500 ] && [[ "$resp" == *"is not bound"* ]] || fail "signin unbound gave $status $resp"
+
+# 9. wake webhook. Ticks 1 and 2 above already ran for delta and epsilon: the second poll
+# stored a routed:mention, so each made exactly one POST (batch_secs is 0).
+posts() { jq -s -c --arg p "$1" '[.[] | select(.path == $p)]' "$sink_log"; }
+ok_posts="$(posts /ok)"
+[ "$(jq length <<<"$ok_posts")" = 1 ] || fail "delta wake POSTs: $ok_posts"
+ok_body="$(jq -r '.[0].body' <<<"$ok_posts")"
+[ "$(jq -c '{mailbox, unread, routed, why, last_seq, via, by_tag}' <<<"$ok_body")" = \
+  '{"mailbox":"delta","unread":2,"routed":1,"why":"new","last_seq":2,"via":"mailroom","by_tag":{"routed:mention":1}}' ] \
+  || fail "delta wake body: $ok_body"
+[ "$(jq -c 'keys' <<<"$ok_body")" = '["by_tag","last_seq","mailbox","routed","unread","via","why"]' ] \
+  || fail "delta wake body carries more than counts: $ok_body"
+[ "$(jq -r '.[0].auth' <<<"$ok_posts")" = "Bearer smoke-auth-delta" ] || fail "delta wake auth header"
+ts="$(jq -r '.[0].ts' <<<"$ok_posts")"
+want="sha256=$(printf '%s.%s' "$ts" "$ok_body" | openssl dgst -sha256 -hmac smoke-hmac-delta -r | cut -d' ' -f1)"
+[ "$(jq -r '.[0].sig' <<<"$ok_posts")" = "$want" ] || fail "delta wake signature does not verify"
+w="$(call delta mailbox_info '{}' | payload | jq -c '.wake')"
+[ "$(jq -c '{configured, shadow, last_status, waked_max_seq, failures, wakes, next_try}' <<<"$w")" = \
+  '{"configured":true,"shadow":false,"last_status":"2xx","waked_max_seq":2,"failures":0,"wakes":1,"next_try":null}' ] \
+  || fail "delta wake info: $w"
+[[ "$w" != *8798* && "$w" != *smoke-hmac* && "$w" != *smoke-auth* ]] || fail "mailbox_info leaks a wake secret: $w"
+
+fail_posts="$(posts /fail)"
+[ "$(jq length <<<"$fail_posts")" = 1 ] || fail "epsilon wake POSTs: $fail_posts"
+[ "$(jq -r '.[0].auth' <<<"$fail_posts")" = null ] || fail "epsilon sent an auth header it was never given"
+w="$(call epsilon mailbox_info '{}' | payload | jq -c '.wake')"
+[ "$(jq -c '{configured, last_status, waked_max_seq, failures, wakes}' <<<"$w")" = \
+  '{"configured":true,"last_status":"5xx","waked_max_seq":0,"failures":1,"wakes":0}' ] \
+  || fail "epsilon wake info: $w"
+[ "$(jq '.next_try != null' <<<"$w")" = true ] || fail "epsilon has no retry time: $w"
+n="$(call epsilon read_mail '{}' | payload | jq '.records | length')"
+[ "$n" = 2 ] || fail "a failed wake changed epsilon's inbox: $n records"
+
+# Another tick: delta is already woken for these, epsilon is backing off. No new POSTs.
+tick
+[ "$(jq -s length "$sink_log")" = 2 ] || fail "a tick inside the floor or the backoff POSTed: $(cat "$sink_log")"
+[ "$(call delta mailbox_info '{}' | payload | jq -r '.wake.last_reason')" = "already woken for these" ] \
+  || fail "delta reason after a third tick"
+
+# An agent without a wake block shows none, and nothing was POSTed for it.
+[ "$(call alpha mailbox_info '{}' | payload | jq 'has("wake")')" = false ] || fail "alpha shows a wake block"
 
 echo "smoke: ok"

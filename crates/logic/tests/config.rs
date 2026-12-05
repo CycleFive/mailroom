@@ -417,3 +417,82 @@ fn trusted_labelers_are_checked() {
         "{e}"
     );
 }
+
+// ---------- wake ----------
+
+fn with_wake(wake: &str) -> String {
+    format!(
+        r#"{{"agents":{{"nyx":{{"signin":"DISCORD_NYX","sources":[
+            {{ "type": "github", "broker": "GITHUB_NYX", "repos": ["CycleFive/kharon"] }}
+        ],"wake":{wake}}}}}}}"#
+    )
+}
+
+#[test]
+fn wake_is_optional_and_absent_by_default() {
+    let c = Config::parse(GOOD).unwrap();
+    assert!(c.agents.values().all(|a| a.wake.is_none()));
+}
+
+#[test]
+fn wake_gets_defaults() {
+    let c = Config::parse(&with_wake(r#"{ "tags": ["routed:review"] }"#)).unwrap();
+    let w = c.agents["nyx"].wake.as_ref().unwrap();
+    assert_eq!(w.tags, vec!["routed:review"]);
+    assert_eq!(
+        (w.batch_secs, w.min_interval_secs, w.rewake_secs),
+        (90, 600, 7200)
+    );
+    assert_eq!((w.allowed_start_hour, w.allowed_end_hour), (0, 0));
+    assert_eq!(w.tz, "UTC");
+    assert!(w.anytime_require.is_empty());
+    assert!(!w.shadow);
+}
+
+#[test]
+fn wake_full_block_parses() {
+    let c = Config::parse(&with_wake(
+        r#"{ "tags": ["routed:mention", "mine"], "batch_secs": 90, "min_interval_secs": 3600,
+             "rewake_secs": 7200, "allowed_start_hour": 8, "allowed_end_hour": 23,
+             "tz": "America/New_York", "anytime_require": [["from:lothrop", "routed:mention"]],
+             "shadow": true }"#,
+    ))
+    .unwrap();
+    let w = c.agents["nyx"].wake.as_ref().unwrap();
+    assert_eq!(w.anytime_require, vec![vec!["from:lothrop", "routed:mention"]]);
+    assert!(w.shadow);
+}
+
+#[test]
+fn wake_rejects_bad_values() {
+    for (wake, want) in [
+        (r#"{ "tags": [] }"#, "wake.tags: must not be empty"),
+        (r#"{ "tags": [""] }"#, "wake.tags: a tag must not be empty"),
+        (
+            r#"{ "tags": ["mine"], "min_interval_secs": 10 }"#,
+            "wake.min_interval_secs",
+        ),
+        (r#"{ "tags": ["mine"], "rewake_secs": 0 }"#, "wake.rewake_secs"),
+        (
+            r#"{ "tags": ["mine"], "allowed_end_hour": 24 }"#,
+            "wake.allowed_end_hour: 24 must be 0-23",
+        ),
+        (r#"{ "tags": ["mine"], "tz": "Mars/Olympus" }"#, "wake.tz"),
+        (
+            r#"{ "tags": ["mine"], "anytime_require": [[]] }"#,
+            "wake.anytime_require",
+        ),
+    ] {
+        let e = err(&with_wake(wake));
+        assert!(e.contains(want), "{wake}: {e}");
+    }
+}
+
+#[test]
+fn wake_rejects_unknown_fields_including_secrets() {
+    // The URL and secret are Worker secrets: a config that tries to carry them fails closed.
+    let e = err(&with_wake(
+        r#"{ "tags": ["mine"], "url": "https://example.invalid/hook" }"#,
+    ));
+    assert!(e.contains("unknown field"), "{e}");
+}

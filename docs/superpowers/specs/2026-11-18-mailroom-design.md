@@ -39,6 +39,9 @@ anyone. This is that design at Cloudflare size, for several agents.
 ## Anti-goals
 
 - Anything that wakes an agent. Delivery stays decoupled from attention.
+  *Amended 2026-12-05 (CycleFive/mailroom#7):* an agent may opt in to a signed,
+  content-free wake webhook; pull stays authoritative. See
+  `2026-12-05-wake-webhook-design.md`.
 - The mailroom acting on Discord or GitHub. It only reads.
 - Marking mail read that the agent did not handle. Only `ack` moves the cursor.
 
