@@ -25,6 +25,40 @@ pub struct AgentConfig {
     /// The service binding of the Discord broker that signs this agent's users in.
     pub signin: String,
     pub sources: Vec<SourceConfig>,
+    /// Opt-in wake webhook. Absent, or present with its Worker secrets unbound: no pushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakeConfig>,
+}
+
+/// When to POST a wake for this agent. The URL and secrets are Worker secrets, never here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WakeConfig {
+    /// Unread records carrying any of these tags are wakeable.
+    pub tags: Vec<String>,
+    /// Wait this long after the earliest new wakeable record, so a burst becomes one POST.
+    #[serde(default = "default_batch_secs")]
+    pub batch_secs: u32,
+    /// After a delivered wake, hold further new mail this long (held, not dropped).
+    #[serde(default = "default_min_interval_secs")]
+    pub min_interval_secs: u32,
+    /// Wake again when the covered mail is still unacknowledged this long after the last wake.
+    #[serde(default = "default_rewake_secs")]
+    pub rewake_secs: u32,
+    /// Allowed hours in `tz`: `start <= hour < end` (wrapping past midnight). Equal values: all hours.
+    #[serde(default)]
+    pub allowed_start_hour: u32,
+    #[serde(default)]
+    pub allowed_end_hour: u32,
+    /// IANA time zone for the allowed hours.
+    #[serde(default = "default_tz")]
+    pub tz: String,
+    /// A new record carrying every tag of one list wakes outside the allowed hours.
+    #[serde(default)]
+    pub anytime_require: Vec<Vec<String>>,
+    /// Decide and record as usual, log the decision, but never POST.
+    #[serde(default)]
+    pub shadow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +213,18 @@ fn default_github_every() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_batch_secs() -> u32 {
+    90
+}
+fn default_min_interval_secs() -> u32 {
+    600
+}
+fn default_rewake_secs() -> u32 {
+    7200
+}
+fn default_tz() -> String {
+    "UTC".into()
+}
 
 /// A configuration problem; `Display` prints the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +267,9 @@ impl Config {
                     agent.signin
                 )));
             }
+            if let Some(wake) = &agent.wake {
+                validate_wake(name, wake)?;
+            }
             let mut keys = BTreeSet::new();
             for (i, source) in agent.sources.iter().enumerate() {
                 validate_source(name, i, source)?;
@@ -243,6 +292,53 @@ fn is_binding_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn validate_wake(agent: &str, wake: &WakeConfig) -> Result<(), ConfigError> {
+    let fail = |field: &str, msg: String| Err(ConfigError(format!("agent {agent:?}: wake.{field}: {msg}")));
+    if wake.tags.is_empty() {
+        return fail("tags", "must not be empty".into());
+    }
+    if wake.tags.iter().any(String::is_empty) {
+        return fail("tags", "a tag must not be empty".into());
+    }
+    if wake.min_interval_secs < MIN_EVERY_SECS {
+        return fail(
+            "min_interval_secs",
+            format!(
+                "{} is below the minimum of {MIN_EVERY_SECS}",
+                wake.min_interval_secs
+            ),
+        );
+    }
+    if wake.rewake_secs < MIN_EVERY_SECS {
+        return fail(
+            "rewake_secs",
+            format!("{} is below the minimum of {MIN_EVERY_SECS}", wake.rewake_secs),
+        );
+    }
+    for (field, hour) in [
+        ("allowed_start_hour", wake.allowed_start_hour),
+        ("allowed_end_hour", wake.allowed_end_hour),
+    ] {
+        if hour > 23 {
+            return fail(field, format!("{hour} must be 0-23"));
+        }
+    }
+    if wake.tz.parse::<chrono_tz::Tz>().is_err() {
+        return fail("tz", format!("{:?} is not an IANA time zone", wake.tz));
+    }
+    if wake
+        .anytime_require
+        .iter()
+        .any(|all| all.is_empty() || all.iter().any(String::is_empty))
+    {
+        return fail(
+            "anytime_require",
+            "each list must hold one or more non-empty tags".into(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_source(agent: &str, index: usize, source: &SourceConfig) -> Result<(), ConfigError> {

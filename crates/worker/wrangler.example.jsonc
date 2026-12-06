@@ -66,6 +66,11 @@
             }
           ]
         },
+        // Optional on any agent: a wake webhook (README, "Wake webhook"). The URL and keys are
+        // Worker secrets (WAKE_URL_<AGENT>, WAKE_HMAC_<AGENT>, optional WAKE_AUTH_<AGENT>),
+        // never vars. Without them nothing is POSTed.
+        //   "wake": { "tags": ["routed:mention", "routed:review", "routed:assigned", "mine"],
+        //             "batch_secs": 90, "min_interval_secs": 3600, "rewake_secs": 7200 }
         "manus": {
           // Service binding of the Discord broker that signs this agent's users in (required).
           "signin": "DISCORD_MANUS",

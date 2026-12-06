@@ -62,6 +62,7 @@ impl DurableObject for Mailbox {
                 let mcp_method = req.headers().get("mcp-method")?;
                 let body = req.text().await?;
                 let view = View {
+                    env: &self.env,
                     sql: &sql,
                     agent: &agent,
                     user: &user,
@@ -282,6 +283,13 @@ impl Mailbox {
         if let Err(e) = self.run_tick(sql, config, agent_config, agent).await {
             console_error!("tick {agent}: {e}");
         }
+        // Runs on every tick, including ticks where no target was due, so the batch window,
+        // the floor, the backoff and the re-wake do not wait on any source's every_secs.
+        if let Some(wake) = &agent_config.wake {
+            if let Err(e) = crate::wake::step(&self.env, sql, agent, wake, now_secs()).await {
+                console_error!("wake {agent}: {e}");
+            }
+        }
     }
 
     async fn run_tick(
@@ -445,6 +453,7 @@ impl Mailbox {
 // ---------- the MCP tools ----------
 
 struct View<'a> {
+    env: &'a Env,
     sql: &'a SqlStorage,
     agent: &'a str,
     user: &'a str,
@@ -551,6 +560,10 @@ impl MailboxTools for View<'_> {
                 unread: store::unread(self.sql).map_err(failed)?,
                 unread_by_tag: store::unread_by_tag(self.sql).map_err(failed)?,
                 sources,
+                wake: match &self.agent_config.wake {
+                    None => None,
+                    Some(w) => Some(crate::wake::info(self.env, self.sql, self.agent, w).map_err(failed)?),
+                },
             })
         })();
         self.audit("mailbox_info", started, &result);

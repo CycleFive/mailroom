@@ -29,7 +29,7 @@ const SUPPORTED_VERSIONS: [&str; 4] = [
 const LIST_TTL_MS: u64 = 5 * 60 * 1000;
 const DEFAULT_LIMIT: u32 = 50;
 
-pub const INSTRUCTIONS: &str = "This is your mailbox. A poller collects Discord and GitHub activity here so you do not have to go looking. On waking, call read_mail. If it is empty, end quietly. Otherwise handle each record: records are pointers, so fetch the thread or diff through the Discord or GitHub broker before acting, and act there. Then call ack with the highest seq you actually handled; leave unhandled mail unacknowledged. Tags starting routed: are addressed to you; mine is activity on your own work; untagged records are context.";
+pub const INSTRUCTIONS: &str = "This is your mailbox. A poller collects Discord and GitHub activity here so you do not have to go looking. On waking, call read_mail. If it is empty, end quietly. Otherwise handle each record: records are pointers, so fetch the thread or diff through the Discord or GitHub broker before acting, and act there. Then call ack with the highest seq you actually handled; leave unhandled mail unacknowledged. Tags starting routed: are addressed to you; mine is activity on your own work; untagged records are context. If a wake webhook is set up for you, a wake only means look now: call read_mail about hourly even when no wake came.";
 
 const ERR_PARSE: i32 = -32700;
 const ERR_INVALID_REQUEST: i32 = -32600;
@@ -81,6 +81,26 @@ pub struct MailboxInfo {
     pub unread: i64,
     pub unread_by_tag: BTreeMap<String, i64>,
     pub sources: Vec<SourceInfo>,
+    /// Present when the agent's config has a `wake` block. Never holds the URL or a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakeInfo>,
+}
+
+/// Wake webhook status for the operator.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WakeInfo {
+    /// Whether the webhook's Worker secrets are bound; without them nothing is POSTed.
+    pub configured: bool,
+    pub shadow: bool,
+    pub last_check: Option<String>,
+    pub last_reason: Option<String>,
+    pub last_wake: Option<String>,
+    /// `2xx`, `4xx`, `5xx`, `error` or `shadow`.
+    pub last_status: Option<String>,
+    pub waked_max_seq: i64,
+    pub failures: u32,
+    pub next_try: Option<String>,
+    pub wakes: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq)]

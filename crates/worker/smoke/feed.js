@@ -4,6 +4,8 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 // Call counts live at module level so they survive across requests.
 let calls10000 = 0;
 let calls20000 = 0;
+let calls40000 = 0;
+let calls50000 = 0;
 
 const author = { id: "1", username: "someone" };
 const message = (id, content, mentions = []) => ({
@@ -39,6 +41,16 @@ export class Feed extends WorkerEntrypoint {
         return Response.json({ name: "general", guild_id: "1" });
       case "/api/channels/20000":
         return Response.json({ name: "other", guild_id: "1" });
+      case "/api/channels/40000":
+        return Response.json({ name: "wake-ok", guild_id: "1" });
+      case "/api/channels/50000":
+        return Response.json({ name: "wake-fail", guild_id: "1" });
+      case "/api/channels/40000/messages":
+        calls40000 += 1;
+        return Response.json(calls40000 === 1 ? [M1] : [M3, M2, M1]);
+      case "/api/channels/50000/messages":
+        calls50000 += 1;
+        return Response.json(calls50000 === 1 ? [M1] : [M3, M2, M1]);
       case "/api/channels/30000":
         return Response.json({ name: "flaky", guild_id: "1" });
       case "/api/channels/10000/messages":

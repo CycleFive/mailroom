@@ -13,6 +13,13 @@
   "vars": {
     // TEST-ONLY: makes every target due on every tick, so the smoke test need not wait for every_secs.
     "MAILROOM_FORCE_DUE": "true",
+    // TEST-ONLY stand-ins for the wake Worker secrets: a local sink started by run.sh.
+    // Real deployments bind these with `wrangler secret put`, never as vars.
+    "WAKE_URL_DELTA": "http://127.0.0.1:8798/ok",
+    "WAKE_HMAC_DELTA": "smoke-hmac-delta",
+    "WAKE_AUTH_DELTA": "smoke-auth-delta",
+    "WAKE_URL_EPSILON": "http://127.0.0.1:8798/fail",
+    "WAKE_HMAC_EPSILON": "smoke-hmac-epsilon",
     "MAILROOM": {
       "agents": {
         "alpha": {
@@ -22,6 +29,18 @@
         "beta": {
           "signin": "FEED",
           "sources": [{ "type": "discord", "broker": "FEED", "every_secs": 60, "channels": ["20000"] }]
+        },
+        // Wakes through the sink, which answers 204.
+        "delta": {
+          "signin": "FEED",
+          "sources": [{ "type": "discord", "broker": "FEED", "every_secs": 60, "channels": ["40000"] }],
+          "wake": { "tags": ["routed:mention"], "batch_secs": 0, "min_interval_secs": 3600, "rewake_secs": 7200 }
+        },
+        // Wakes through the sink, which answers 503.
+        "epsilon": {
+          "signin": "FEED",
+          "sources": [{ "type": "discord", "broker": "FEED", "every_secs": 60, "channels": ["50000"] }],
+          "wake": { "tags": ["routed:mention"], "batch_secs": 0 }
         },
         // TEST-ONLY: its signin names a binding that is deliberately absent from "services".
         "gamma": {

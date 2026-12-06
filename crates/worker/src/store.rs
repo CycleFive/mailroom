@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use mailroom_logic::record::{Kind, NewRecord, Record, Src};
+use mailroom_logic::time::epoch;
+use mailroom_logic::wake::Head;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use worker::{Error, Result, SqlStorage, SqlStorageValue};
@@ -182,6 +184,36 @@ pub fn unread(sql: &SqlStorage) -> Result<i64> {
         )?
         .one()?;
     Ok(row.n)
+}
+
+#[derive(Deserialize)]
+struct HeadRow {
+    seq: i64,
+    ts_ingest: String,
+    tags: String,
+}
+
+/// Unread records without their contents (seq, ingest time, tags), oldest first: what the
+/// wake decider needs.
+pub fn unread_heads(sql: &SqlStorage) -> Result<Vec<Head>> {
+    let after = cursor(sql)?;
+    let rows: Vec<HeadRow> = sql
+        .exec(
+            "SELECT seq, ts_ingest, tags FROM inbox WHERE seq > ? ORDER BY seq",
+            vec![after.into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .map(|r| {
+            let tags: Vec<String> = serde_json::from_str(&r.tags)
+                .map_err(|e| Error::RustError(format!("inbox row {}: tags: {e}", r.seq)))?;
+            Ok(Head {
+                seq: r.seq,
+                tags,
+                ingested: epoch(&r.ts_ingest).unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 /// Unread records per tag (a record with several tags counts under each).

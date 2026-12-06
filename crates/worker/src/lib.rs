@@ -3,6 +3,7 @@
 mod object;
 mod service_feed;
 mod store;
+mod wake;
 
 use futures_util::future::join_all;
 use mailroom_logic::config::Config;

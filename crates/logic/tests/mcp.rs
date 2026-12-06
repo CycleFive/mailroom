@@ -67,6 +67,7 @@ impl Mailbox for FakeMailbox {
             unread: 1,
             unread_by_tag: BTreeMap::new(),
             sources: vec![],
+            wake: None,
         })
     }
 }

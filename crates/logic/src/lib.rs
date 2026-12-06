@@ -9,5 +9,6 @@ pub mod github;
 pub mod mcp;
 pub mod record;
 pub mod time;
+pub mod wake;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
