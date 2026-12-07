@@ -91,6 +91,8 @@ async fn post(hook: &Hook, body: &str, now: i64) -> Option<u16> {
 /// nothing but the wake state: the inbox and the read cursor are never touched.
 pub async fn step(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig, now: i64) -> Result<()> {
     let mut state: WakeState = store::get_json(sql, STATE_KEY)?.unwrap_or_default();
+    // A guard that ran out without an ack: the run died or never acked. Count it and carry on.
+    wake::expire(&mut state, now, config);
     let previous_reason = state.last_reason.clone();
     let hook = hook(env, agent);
     let heads = store::unread_heads(sql)?;
@@ -144,9 +146,28 @@ pub async fn step(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig,
     Ok(())
 }
 
+/// An `ack` up to `seq` reached the mailbox: ends the in-flight wake when it covers what that
+/// wake announced. Best effort by design: the ack itself has already moved the cursor, and
+/// a flag that is not cleared here still ends by its timeout.
+pub fn acked(sql: &SqlStorage, seq: i64) {
+    let result = (|| -> Result<()> {
+        let Some(mut state) = store::get_json::<WakeState>(sql, STATE_KEY)? else {
+            return Ok(());
+        };
+        if wake::acked(&mut state, seq) {
+            store::put_json(sql, STATE_KEY, &state)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        console_error!("wake ack: {e}");
+    }
+}
+
 /// The operator's view of the webhook for `mailbox_info`; never the URL or a secret.
-pub fn info(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig) -> Result<WakeInfo> {
+pub fn info(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig, now: i64) -> Result<WakeInfo> {
     let state: WakeState = store::get_json(sql, STATE_KEY)?.unwrap_or_default();
+    let in_flight_since = wake::in_flight(&state, now, config).then(|| iso(state.in_flight_since));
     Ok(WakeInfo {
         configured: hook(env, agent).is_some(),
         shadow: config.shadow,
@@ -158,5 +179,7 @@ pub fn info(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig) -> Re
         failures: state.failures,
         next_try: (state.next_try != 0).then(|| iso(state.next_try)),
         wakes: state.wakes,
+        in_flight_since,
+        in_flight_timeouts: state.in_flight_timeouts,
     })
 }

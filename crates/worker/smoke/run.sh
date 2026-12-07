@@ -195,8 +195,20 @@ n="$(call epsilon read_mail '{}' | payload | jq '.records | length')"
 # Another tick: delta is already woken for these, epsilon is backing off. No new POSTs.
 tick
 [ "$(jq -s length "$sink_log")" = 2 ] || fail "a tick inside the floor or the backoff POSTed: $(cat "$sink_log")"
-[ "$(call delta mailbox_info '{}' | payload | jq -r '.wake.last_reason')" = "already woken for these" ] \
+[ "$(call delta mailbox_info '{}' | payload | jq -r '.wake.last_reason')" = "wake in flight" ] \
   || fail "delta reason after a third tick"
+
+# The delivered wake is in flight until an ack covers it (waked_max_seq is 2).
+[ "$(call delta mailbox_info '{}' | payload | jq '.wake.in_flight_since != null')" = true ] \
+  || fail "delta wake is not in flight after a delivered POST"
+call delta ack '{"seq":1}' >/dev/null
+[ "$(call delta mailbox_info '{}' | payload | jq '.wake.in_flight_since != null')" = true ] \
+  || fail "a partial ack ended delta's in-flight wake"
+call delta ack '{"seq":2}' >/dev/null
+w="$(call delta mailbox_info '{}' | payload | jq -c '.wake')"
+[ "$(jq -c '{in_flight_since, in_flight_timeouts}' <<<"$w")" = '{"in_flight_since":null,"in_flight_timeouts":0}' ] \
+  || fail "an ack that covers the wake did not end it: $w"
+[ "$(jq -s length "$sink_log")" = 2 ] || fail "acking rang the endpoint: $(cat "$sink_log")"
 
 # An agent without a wake block shows none, and nothing was POSTed for it.
 [ "$(call alpha mailbox_info '{}' | payload | jq 'has("wake")')" = false ] || fail "alpha shows a wake block"

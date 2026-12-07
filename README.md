@@ -252,7 +252,7 @@ due), mailroom looks at the unread records past the cursor and decides whether t
 ```jsonc
 "wake": {
   "tags": ["routed:mention", "routed:reply", "routed:assigned", "routed:review", "mine"],
-  "batch_secs": 90, "min_interval_secs": 3600, "rewake_secs": 7200,
+  "batch_secs": 90, "min_interval_secs": 900, "rewake_secs": 7200, "in_flight_secs": 2700,
   "allowed_start_hour": 0, "allowed_end_hour": 0, "tz": "America/New_York",
   "anytime_require": [["from:lothrop", "routed:mention"]],
   "shadow": false
@@ -265,10 +265,31 @@ due), mailroom looks at the unread records past the cursor and decides whether t
 | `batch_secs` | `90` | New wakeable mail waits this long after the earliest such record, so a burst becomes one POST. The cron runs once a minute, so the wait rounds up to the next tick. |
 | `min_interval_secs` | `600` | After a delivered wake, further new mail is held (not dropped) this long. Minimum `60`. |
 | `rewake_secs` | `7200` | If the mail a wake covered is still unacknowledged this long after it, POST again (`why: "rewake"`). Minimum `60`. |
+| `in_flight_secs` | `2700` | After a delivered wake, ring no more until an `ack` covers what it announced, or until this long has passed. See "In flight" below. Never longer than `rewake_secs`. Minimum `60`; `0` turns the guard off. |
 | `allowed_start_hour`, `allowed_end_hour` | `0`, `0` | Hours in `tz` when a wake may go out: `start <= hour < end`, wrapping past midnight. Equal values mean all hours. Outside them a wake is queued, not dropped. 0-23. |
 | `tz` | `"UTC"` | IANA time zone for the hours. |
 | `anytime_require` | `[]` | A new record carrying **every** tag of one list wakes outside the allowed hours. |
 | `shadow` | `false` | Decide and record as if delivered, log the decision, never POST. For comparing against another waker before switching over. Works without the secrets. |
+
+**In flight.** A delivered wake (or a `shadow` one) is *in flight* until the agent has dealt
+with it. While it is, mailroom does not ring again: new wakeable mail is held, not dropped,
+and a run that is still reading picks it up on its next pass anyway. The flag clears when
+
+- an `ack` reaches `waked_max_seq`, the highest wakeable seq the wake covered. A smaller
+  ack means that wake's mail is still unread, so the flag stays; or
+- `in_flight_secs` has passed (capped at `rewake_secs`, so the guard can never hold a
+  rewake back). This is the way out when a run dies or never acks. Set it a little longer
+  than the longest run you expect: a routine that drains for up to 30 minutes wants the
+  default 45.
+
+`min_interval_secs` still applies after the flag clears, so it only has to stop a stream of
+short runs from ringing back to back; with the guard on, 900 (15 minutes) does that, at most
+four wakes an hour. Agents that do not ack, or that do not mind a second run, can set
+`in_flight_secs` to `0` and rely on `min_interval_secs` alone.
+
+`anytime_require` lifts the allowed hours only. It does **not** bypass the in-flight guard
+or `min_interval_secs`: a run in flight is reading and will see the mail, and a second ring
+would only start a duplicate run. If that run died, the timeout bounds the wait.
 
 **Secrets.** Never in `MAILROOM` (it is parsed on every request and too easy to log). Per
 agent, with `<NAME>` the agent name upper-cased and `-` written `_`:
@@ -599,8 +620,11 @@ quietly. Otherwise go through the records oldest first. A record is a pointer: b
 acting, fetch the thread or diff through the Discord or GitHub broker, and act there.
 Records tagged routed:* are addressed to you; mine is activity on your own work; untagged
 records are context. When you are done, call ack with the highest seq you actually
-handled. Leave anything you did not handle unacknowledged. Call read_mail about hourly
-even when no wake webhook fired: a wake means "look now", not "this is the only copy".
+handled. Leave anything you did not handle unacknowledged. After acking, call read_mail
+again and repeat until it is empty: mail that lands while you work is yours to take now,
+and mailroom does not ring again while a wake is in flight (see "In flight"). Ack last,
+once you are done. Call read_mail about hourly even when no wake webhook fired: a wake
+means "look now", not "this is the only copy".
 ```
 
 ## Development

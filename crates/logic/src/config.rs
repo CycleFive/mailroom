@@ -56,6 +56,12 @@ pub struct WakeConfig {
     /// A new record carrying every tag of one list wakes outside the allowed hours.
     #[serde(default)]
     pub anytime_require: Vec<Vec<String>>,
+    /// After a delivered wake, ring no more until an `ack` covers what it announced, or until
+    /// this long has passed, whichever comes first. A run that is still reading picks new mail up
+    /// itself; the timeout is for a run that died. Never longer than `rewake_secs`. `0` turns
+    /// the guard off.
+    #[serde(default = "default_in_flight_secs")]
+    pub in_flight_secs: u32,
     /// Decide and record as usual, log the decision, but never POST.
     #[serde(default)]
     pub shadow: bool,
@@ -222,6 +228,9 @@ fn default_min_interval_secs() -> u32 {
 fn default_rewake_secs() -> u32 {
     7200
 }
+fn default_in_flight_secs() -> u32 {
+    2700
+}
 fn default_tz() -> String {
     "UTC".into()
 }
@@ -308,6 +317,15 @@ fn validate_wake(agent: &str, wake: &WakeConfig) -> Result<(), ConfigError> {
             format!(
                 "{} is below the minimum of {MIN_EVERY_SECS}",
                 wake.min_interval_secs
+            ),
+        );
+    }
+    if wake.in_flight_secs != 0 && wake.in_flight_secs < MIN_EVERY_SECS {
+        return fail(
+            "in_flight_secs",
+            format!(
+                "{} is below the minimum of {MIN_EVERY_SECS} (0 turns the guard off)",
+                wake.in_flight_secs
             ),
         );
     }

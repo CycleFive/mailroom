@@ -101,6 +101,10 @@ pub struct WakeInfo {
     pub failures: u32,
     pub next_try: Option<String>,
     pub wakes: u64,
+    /// When the wake that is still being handled went out; absent when none is in flight.
+    pub in_flight_since: Option<String>,
+    /// Times the in-flight guard ran out without an ack.
+    pub in_flight_timeouts: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
