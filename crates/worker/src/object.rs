@@ -514,6 +514,8 @@ impl MailboxTools for View<'_> {
                 )));
             }
             store::set_cursor(self.sql, args.seq).map_err(failed)?;
+            // The wake that announced this mail is no longer being handled.
+            crate::wake::acked(self.sql, args.seq);
             Ok(AckResult {
                 cursor: args.seq,
                 unread: store::unread(self.sql).map_err(failed)?,
@@ -562,7 +564,9 @@ impl MailboxTools for View<'_> {
                 sources,
                 wake: match &self.agent_config.wake {
                     None => None,
-                    Some(w) => Some(crate::wake::info(self.env, self.sql, self.agent, w).map_err(failed)?),
+                    Some(w) => Some(
+                        crate::wake::info(self.env, self.sql, self.agent, w, now_secs()).map_err(failed)?,
+                    ),
                 },
             })
         })();

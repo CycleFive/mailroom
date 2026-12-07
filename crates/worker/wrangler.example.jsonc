@@ -70,7 +70,8 @@
         // Worker secrets (WAKE_URL_<AGENT>, WAKE_HMAC_<AGENT>, optional WAKE_AUTH_<AGENT>),
         // never vars. Without them nothing is POSTed.
         //   "wake": { "tags": ["routed:mention", "routed:review", "routed:assigned", "mine"],
-        //             "batch_secs": 90, "min_interval_secs": 3600, "rewake_secs": 7200 }
+        //             "batch_secs": 90, "min_interval_secs": 900, "rewake_secs": 7200,
+        //             "in_flight_secs": 2700 }
         "manus": {
           // Service binding of the Discord broker that signs this agent's users in (required).
           "signin": "DISCORD_MANUS",

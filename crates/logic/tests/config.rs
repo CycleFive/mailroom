@@ -443,6 +443,7 @@ fn wake_gets_defaults() {
         (w.batch_secs, w.min_interval_secs, w.rewake_secs),
         (90, 600, 7200)
     );
+    assert_eq!(w.in_flight_secs, 2700);
     assert_eq!((w.allowed_start_hour, w.allowed_end_hour), (0, 0));
     assert_eq!(w.tz, "UTC");
     assert!(w.anytime_require.is_empty());
@@ -453,14 +454,21 @@ fn wake_gets_defaults() {
 fn wake_full_block_parses() {
     let c = Config::parse(&with_wake(
         r#"{ "tags": ["routed:mention", "mine"], "batch_secs": 90, "min_interval_secs": 3600,
-             "rewake_secs": 7200, "allowed_start_hour": 8, "allowed_end_hour": 23,
+             "rewake_secs": 7200, "in_flight_secs": 1800, "allowed_start_hour": 8, "allowed_end_hour": 23,
              "tz": "America/New_York", "anytime_require": [["from:lothrop", "routed:mention"]],
              "shadow": true }"#,
     ))
     .unwrap();
     let w = c.agents["nyx"].wake.as_ref().unwrap();
     assert_eq!(w.anytime_require, vec![vec!["from:lothrop", "routed:mention"]]);
+    assert_eq!(w.in_flight_secs, 1800);
     assert!(w.shadow);
+}
+
+#[test]
+fn wake_in_flight_guard_can_be_turned_off() {
+    let c = Config::parse(&with_wake(r#"{ "tags": ["mine"], "in_flight_secs": 0 }"#)).unwrap();
+    assert_eq!(c.agents["nyx"].wake.as_ref().unwrap().in_flight_secs, 0);
 }
 
 #[test]
@@ -473,6 +481,10 @@ fn wake_rejects_bad_values() {
             "wake.min_interval_secs",
         ),
         (r#"{ "tags": ["mine"], "rewake_secs": 0 }"#, "wake.rewake_secs"),
+        (
+            r#"{ "tags": ["mine"], "in_flight_secs": 30 }"#,
+            "wake.in_flight_secs",
+        ),
         (
             r#"{ "tags": ["mine"], "allowed_end_hour": 24 }"#,
             "wake.allowed_end_hour: 24 must be 0-23",

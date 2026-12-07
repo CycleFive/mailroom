@@ -42,6 +42,11 @@ pub struct WakeState {
     pub last_wake: i64,
     /// The highest wakeable seq a delivered wake covered.
     pub waked_max_seq: i64,
+    /// Epoch seconds a delivered wake went out and no `ack` has covered it since; 0 when no wake
+    /// is in flight. While it is younger than the guard's timeout, nothing rings.
+    pub in_flight_since: i64,
+    /// Guards that ran out without an ack, ever: a run that died, or one that never acked.
+    pub in_flight_timeouts: u64,
     /// No POST before this (epoch seconds) after a failure; 0 when not backing off.
     pub next_try: i64,
     /// Failed POSTs in a row.
@@ -124,6 +129,44 @@ fn anytime(head: &Head, wake: &WakeConfig) -> bool {
         .any(|all| !all.is_empty() && all.iter().all(|t| head.tags.contains(t)))
 }
 
+/// How long a wake stays in flight: `in_flight_secs`, capped at `rewake_secs` so the guard can
+/// never hold back a rewake. `0` when the guard is off.
+pub fn in_flight_limit(wake: &WakeConfig) -> i64 {
+    i64::from(wake.in_flight_secs.min(wake.rewake_secs))
+}
+
+/// Whether a wake is in flight at `now`: one was delivered, no ack has covered it, and the
+/// timeout has not run out.
+pub fn in_flight(state: &WakeState, now: i64, wake: &WakeConfig) -> bool {
+    let limit = in_flight_limit(wake);
+    limit > 0 && state.in_flight_since != 0 && now < state.in_flight_since + limit
+}
+
+/// An `ack` up to `seq` arrived. It ends the in-flight wake when it reaches the highest seq
+/// that wake covered (`waked_max_seq`): the agent has seen what it was told about. A smaller
+/// ack leaves the flag, because the wake's mail is still unread. Returns whether it changed.
+pub fn acked(state: &mut WakeState, seq: i64) -> bool {
+    if state.in_flight_since != 0 && seq >= state.waked_max_seq {
+        state.in_flight_since = 0;
+        return true;
+    }
+    false
+}
+
+/// Clears a flag whose timeout has run out and counts it. Returns whether it counted one.
+/// With the guard off the flag is cleared without counting: nothing ran out.
+pub fn expire(state: &mut WakeState, now: i64, wake: &WakeConfig) -> bool {
+    if state.in_flight_since == 0 || in_flight(state, now, wake) {
+        return false;
+    }
+    state.in_flight_since = 0;
+    if in_flight_limit(wake) == 0 {
+        return false;
+    }
+    state.in_flight_timeouts += 1;
+    true
+}
+
 /// The pure decision: `heads` are the unread records (past the cursor), oldest first.
 pub fn decide(heads: &[Head], state: &WakeState, now: i64, wake: &WakeConfig) -> Decision {
     let wakeable = wakeable(heads, wake);
@@ -132,6 +175,9 @@ pub fn decide(heads: &[Head], state: &WakeState, now: i64, wake: &WakeConfig) ->
     }
     if now < state.next_try {
         return Decision::Hold("backoff after failed POST");
+    }
+    if in_flight(state, now, wake) {
+        return Decision::Hold("wake in flight");
     }
     let fresh: Vec<&&Head> = wakeable.iter().filter(|h| h.seq > state.waked_max_seq).collect();
     if let Some(first) = fresh.iter().map(|h| h.ingested).min() {
@@ -258,6 +304,7 @@ pub fn record(state: &mut WakeState, status: Option<u16>, shadow: bool, covered:
         state.last_wake = now;
         state.last_wake_at = Some(crate::time::iso(now));
         state.waked_max_seq = state.waked_max_seq.max(covered);
+        state.in_flight_since = now;
         state.next_try = 0;
         state.failures = 0;
         state.wakes += 1;
