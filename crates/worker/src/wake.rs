@@ -91,6 +91,10 @@ async fn post(hook: &Hook, body: &str, now: i64) -> Option<u16> {
 /// nothing but the wake state: the inbox and the read cursor are never touched.
 pub async fn step(env: &Env, sql: &SqlStorage, agent: &str, config: &WakeConfig, now: i64) -> Result<()> {
     let mut state: WakeState = store::get_json(sql, STATE_KEY)?.unwrap_or_default();
+    // The read cursor is the truth: if it already covers what the last wake announced, the
+    // wake is handled even when its ack never cleared the flag (an ack that landed while this
+    // tick was posting, or a run that found nothing new to ack).
+    wake::acked(&mut state, store::cursor(sql)?);
     // A guard that ran out without an ack: the run died or never acked. Count it and carry on.
     wake::expire(&mut state, now, config);
     let previous_reason = state.last_reason.clone();
