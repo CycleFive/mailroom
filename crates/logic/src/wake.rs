@@ -142,9 +142,12 @@ pub fn in_flight(state: &WakeState, now: i64, wake: &WakeConfig) -> bool {
     limit > 0 && state.in_flight_since != 0 && now < state.in_flight_since + limit
 }
 
-/// An `ack` up to `seq` arrived. It ends the in-flight wake when it reaches the highest seq
-/// that wake covered (`waked_max_seq`): the agent has seen what it was told about. A smaller
-/// ack leaves the flag, because the wake's mail is still unread. Returns whether it changed.
+/// An `ack` up to `seq` arrived, or the read cursor stands at `seq`. It ends the in-flight wake
+/// when it reaches the highest seq that wake covered (`waked_max_seq`): the agent has seen what
+/// it was told about. A smaller seq leaves the flag, because the wake's mail is still unread.
+/// Every tick also calls this with the cursor, so a flag whose ack was lost (overwritten by a
+/// tick that was mid-POST, or never sent because nothing new needed acking) still clears.
+/// Returns whether it changed.
 pub fn acked(state: &mut WakeState, seq: i64) -> bool {
     if state.in_flight_since != 0 && seq >= state.waked_max_seq {
         state.in_flight_since = 0;

@@ -503,3 +503,21 @@ fn mail_that_lands_mid_run_and_is_drained_never_rings() {
     assert!(acked(&mut s, 4));
     assert_eq!(decide(&[], &s, T + 60, &w), Decision::Hold("nothing routed"));
 }
+
+#[test]
+fn a_cursor_that_covers_the_wake_clears_a_flag_whose_ack_was_lost() {
+    // The tick that posted saved its state after the agent's ack had already cleared the
+    // flag, so the flag came back. The next tick settles it against the read cursor.
+    let w = nyx();
+    let mut s = woken(T - 300, 3);
+    let recs = [head(4, &["mine"], 1200)];
+    assert_eq!(decide(&recs, &s, T, &w), Decision::Hold("wake in flight"));
+    let cursor = 3;
+    assert!(acked(&mut s, cursor));
+    assert!(!in_flight(&s, T, &w));
+    assert_eq!(s.in_flight_timeouts, 0);
+    // A cursor still short of the covered seq leaves a live wake alone.
+    let mut s = woken(T - 300, 5);
+    assert!(!acked(&mut s, 4));
+    assert!(in_flight(&s, T, &w));
+}
