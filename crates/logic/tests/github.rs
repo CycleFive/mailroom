@@ -533,13 +533,47 @@ fn full<F: Fn(u64) -> String>(first: u64, make: F) -> String {
 }
 
 #[test]
-fn full_all_new_list_yields_one_gap_naming_it() {
+fn full_all_new_list_pages_back_and_yields_no_gap() {
     let f = feed();
     // issue comments ids 101..=150 are all above the stored 100
     f.on(
         ICOMMENTS,
         &full(101, |id| icomment(id, "a", "x", 3, "2026-11-18T11:00:00Z")),
     );
+    // page 2 reaches an already-seen comment, so the read is complete
+    f.on(
+        &format!("{ICOMMENTS}&page=2"),
+        &list(&[icomment(100, "a", "x", 3, "2026-11-18T11:00:00Z")]),
+    );
+    let p = poll(&f, Some(state()));
+    assert!(gaps(&p).is_empty());
+    assert_eq!(
+        p.records.iter().filter(|r| r.kind == Kind::IssueComment).count(),
+        50
+    );
+    assert_eq!(p.state.last_issue_comment_id, 150);
+    assert_eq!(
+        f.calls().iter().filter(|c| c.contains("issues/comments")).count(),
+        2
+    );
+}
+
+#[test]
+fn list_still_full_at_the_page_cap_yields_one_gap_naming_it() {
+    let f = feed();
+    for pg in 1..=5u64 {
+        let path = if pg == 1 {
+            ICOMMENTS.to_string()
+        } else {
+            format!("{ICOMMENTS}&page={pg}")
+        };
+        f.on(
+            &path,
+            &full(101 + (pg - 1) * 50, |id| {
+                icomment(id, "a", "x", 3, "2026-11-18T11:00:00Z")
+            }),
+        );
+    }
     let p = poll(&f, Some(state()));
     let g = gaps(&p);
     assert_eq!(g.len(), 1);
@@ -554,12 +588,26 @@ fn full_all_new_list_yields_one_gap_naming_it() {
     assert!(g[0].title.contains("issue_comments"));
     assert!(g[0].title.contains(R));
     assert!(g[0].tags.is_empty());
+    assert_eq!(
+        p.records.iter().filter(|r| r.kind == Kind::IssueComment).count(),
+        250
+    );
 }
 
 #[test]
-fn full_all_new_event_list_yields_events_gap() {
+fn event_list_still_full_at_the_page_cap_yields_events_gap() {
     let f = feed();
-    f.on(EVENTS, &full(101, |id| event(id, "subscribed", "a", "a", "")));
+    for pg in 1..=5u64 {
+        let path = if pg == 1 {
+            EVENTS.to_string()
+        } else {
+            format!("{EVENTS}&page={pg}")
+        };
+        f.on(
+            &path,
+            &full(101 + (pg - 1) * 50, |id| event(id, "subscribed", "a", "a", "")),
+        );
+    }
     let p = poll(&f, Some(state()));
     let g = gaps(&p);
     assert_eq!(g.len(), 1);
@@ -593,6 +641,12 @@ fn each_list_has_its_own_gap_name() {
     f.on(ISSUES, &full(6, |n| issue(n, "a", "")));
     f.on(PULLS, &full(6, |n| pull(n, "a", "2026-11-18T09:00:00Z", "")));
     f.on(RCOMMENTS, &full(101, |id| rcomment(id, "a", "x", 3)));
+    for pg in 2..=5u64 {
+        f.on(
+            &format!("{RCOMMENTS}&page={pg}"),
+            &full(101 + (pg - 1) * 50, |id| rcomment(id, "a", "x", 3)),
+        );
+    }
     let p = poll(&f, Some(state()));
     let mut names: Vec<String> = gaps(&p)
         .iter()
