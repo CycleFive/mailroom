@@ -237,6 +237,31 @@ fn new_reaction_yields_one_record_per_new_reactor() {
 }
 
 #[test]
+fn reaction_on_a_message_past_page_one_is_recorded() {
+    // Page 1 is a full page of new messages, ids 1051..=1100, newest first.
+    let p1: Vec<String> = (1051..=1100)
+        .rev()
+        .map(|i| msg(&i.to_string(), "1", "x"))
+        .collect();
+    let f = feed_with(&page(&p1));
+    // Page 2 holds the reacted message; a short page ends the paging.
+    let reacted = r#"{"id":"1040","type":0,"timestamp":"t","content":"x","author":{"id":"1","username":"u"},"reactions":[{"count":1,"emoji":{"id":null,"name":"✅"}}]}"#;
+    f.on(
+        "/channels/555/messages?limit=50&before=1051",
+        &page(&[reacted.to_string(), msg("1030", "1", "y"), msg("1020", "1", "z")]),
+    );
+    f.on(
+        "/channels/555/messages/1040/reactions/%E2%9C%85?limit=100",
+        r#"[{"id":"7","username":"g"}]"#,
+    );
+    let p = poll(&f, &opts(true, true), Some(state(1000)));
+    let reactions: Vec<_> = p.records.iter().filter(|r| r.kind == Kind::Reaction).collect();
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].id, "dc:react:1040:✅:7");
+    assert_eq!(p.state.reactions["1040"]["✅"], ["7"]);
+}
+
+#[test]
 fn first_contact_snapshots_existing_reactors() {
     let f = feed_with(&with_reaction(CHECK, 1));
     f.on("/channels/555", r#"{"name":"general","guild_id":"777"}"#);
