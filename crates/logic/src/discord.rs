@@ -14,6 +14,11 @@ const PAGE_LIMIT: &str = "50";
 const BODY_MAX: usize = 2000;
 /// One reactor fetch returns at most this many users; a list at the cap is not fetched again.
 const REACTOR_CAP: usize = 100;
+/// Stored reactor state is kept for at most this many message ids: the newest ones.
+/// A message outside the read window keeps its state (and its diff baseline) until
+/// it falls out of this many, so a reaction added while it is unread is still diffed
+/// correctly if it is read again, and the state cannot grow without bound.
+const REACTION_STATE_MAX: usize = 250;
 const REACTOR_LIMIT: &str = "100";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,7 +251,8 @@ pub async fn poll_channel(
     }
     let mut new: Vec<(u64, Message)> = Vec::new();
     let mut seen_max = ids.iter().copied().max().unwrap_or(0);
-    let mut full_and_new = first.len() == PAGE && ids.iter().all(|&i| i > prev.watermark);
+    let first_full = first.len() == PAGE;
+    let mut full_and_new = first_full && ids.iter().all(|&i| i > prev.watermark);
     let mut lowest = ids.iter().copied().min();
     let mut pages = 1;
     // Every message read this poll (all pages, new and old) is one whose reactions are
@@ -260,7 +266,12 @@ pub async fn poll_channel(
     }
 
     let mut gap = false;
-    while full_and_new {
+    // Page while a burst is in progress (full_and_new). A quiet poll also reads one
+    // page past page 1: a message pushed off page 1 gradually, a few messages per
+    // poll, is otherwise never read again, so a reaction added to it after that was
+    // lost — the drift half of the measured reaction shortfall, distinct from the
+    // burst half. The extra page is read once, not paged further on its own.
+    while full_and_new || (pages == 1 && first_full) {
         if pages == MAX_PAGES {
             gap = true;
             break;
@@ -388,6 +399,29 @@ pub async fn poll_channel(
                     .or_default()
                     .insert(key.clone(), list);
             }
+        }
+        // Keep the stored reactor state of messages this poll did not read. The
+        // map above is rebuilt from this poll's pages only, so without this a
+        // message that has drifted out of the read window loses its diff baseline
+        // on the next poll; if it is read again later, its reactors would be
+        // rebuilt from nothing. Messages read this poll are not carried over —
+        // their state above already reflects what was seen, including an emoji
+        // whose reactions were all removed. Bounded to the newest
+        // REACTION_STATE_MAX message ids.
+        let tracked: std::collections::BTreeSet<&str> =
+            tracked_info.iter().map(|(id, _)| id.as_str()).collect();
+        for (message_id, emojis) in &prev.reactions {
+            if !tracked.contains(message_id.as_str()) {
+                reactions
+                    .entry(message_id.clone())
+                    .or_insert_with(|| emojis.clone());
+            }
+        }
+        if reactions.len() > REACTION_STATE_MAX {
+            let mut ids_desc: Vec<String> = reactions.keys().cloned().collect();
+            ids_desc.sort_by_key(|k| std::cmp::Reverse(k.parse::<u64>().unwrap_or(0)));
+            ids_desc.truncate(REACTION_STATE_MAX);
+            reactions.retain(|k, _| ids_desc.contains(k));
         }
     }
 

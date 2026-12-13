@@ -261,6 +261,84 @@ fn reaction_on_a_message_past_page_one_is_recorded() {
     assert_eq!(p.state.reactions["1040"]["✅"], ["7"]);
 }
 
+fn msg_with_reaction(id: &str, count: u32) -> String {
+    format!(
+        r#"{{"id":"{id}","type":0,"timestamp":"t","content":"x","author":{{"id":"1","username":"u"}},"reactions":[{{"count":{count},"emoji":{{"id":null,"name":"✅"}}}}]}}"#
+    )
+}
+
+/// A page of plain messages for the id range, newest first, with one reacted
+/// message substituted in when `reacted` names an id in the range.
+fn page_of(range: std::ops::RangeInclusive<u64>, reacted: Option<(&str, u32)>) -> String {
+    let msgs: Vec<String> = range
+        .rev()
+        .map(|i| {
+            let id = i.to_string();
+            match reacted {
+                Some((rid, count)) if rid == id => msg_with_reaction(&id, count),
+                _ => msg(&id, "1", "m"),
+            }
+        })
+        .collect();
+    page(&msgs)
+}
+
+#[test]
+fn reaction_after_message_drifts_off_page_one_is_recorded() {
+    // Message 1000 starts on page 1 with one ✅ reactor, already stored.
+    let mut start = state(1000);
+    start.reactions.insert(
+        "1000".into(),
+        BTreeMap::from([("✅".to_string(), vec!["1".to_string()])]),
+    );
+
+    // Poll A: 25 new messages arrive. 1000 is still on page 1, unchanged.
+    let fa = feed_with(&page_of(976..=1025, Some(("1000", 1))));
+    fa.on(
+        "/channels/555/messages?limit=50&before=976",
+        &page_of(926..=975, None),
+    );
+    let pa = poll(&fa, &opts(true, true), Some(start));
+    assert!(pa.records.iter().all(|r| r.kind != Kind::Reaction));
+    assert_eq!(pa.state.reactions["1000"]["✅"], ["1"]);
+
+    // Poll B: 25 more. 1000 has left page 1; only the drift page still reads it.
+    let fb = feed_with(&page_of(1001..=1050, None));
+    fb.on(
+        "/channels/555/messages?limit=50&before=1001",
+        &page_of(951..=1000, Some(("1000", 1))),
+    );
+    let pb = poll(&fb, &opts(true, true), Some(pa.state));
+    assert!(pb.records.iter().all(|r| r.kind != Kind::Reaction));
+    assert_eq!(pb.state.reactions["1000"]["✅"], ["1"]);
+
+    // Poll C: a second reactor lands on 1000, still off page 1. It is recorded.
+    let fc = feed_with(&page_of(1001..=1050, None));
+    fc.on(
+        "/channels/555/messages?limit=50&before=1001",
+        &page_of(951..=1000, Some(("1000", 2))),
+    );
+    fc.on(
+        "/channels/555/messages/1000/reactions/%E2%9C%85?limit=100",
+        r#"[{"id":"1","username":"a"},{"id":"2","username":"b"}]"#,
+    );
+    let pc = poll(&fc, &opts(true, true), Some(pb.state));
+    let reactions: Vec<_> = pc.records.iter().filter(|r| r.kind == Kind::Reaction).collect();
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].id, "dc:react:1000:✅:2");
+    assert_eq!(pc.state.reactions["1000"]["✅"], ["1", "2"]);
+
+    // Poll D: 50 more new messages push 1000 past the drift page as well. It is
+    // not read this poll, but its stored reactor state is retained, not dropped.
+    let fd = feed_with(&page_of(1051..=1100, None));
+    fd.on(
+        "/channels/555/messages?limit=50&before=1051",
+        &page_of(1001..=1050, None),
+    );
+    let pd = poll(&fd, &opts(true, true), Some(pc.state));
+    assert_eq!(pd.state.reactions["1000"]["✅"], ["1", "2"]);
+}
+
 #[test]
 fn first_contact_snapshots_existing_reactors() {
     let f = feed_with(&with_reaction(CHECK, 1));
