@@ -10,6 +10,9 @@ use crate::time::{epoch, iso};
 const PER_PAGE: &str = "50";
 /// A list response with this many items may have more behind it.
 const PER_PAGE_N: usize = 50;
+/// The id-ordered lists (comments, review comments, events) are read at most this many
+/// pages per poll while every item read so far is new.
+const LIST_MAX_PAGES: usize = 5;
 const REVIEWS_PER_PAGE: &str = "100";
 const REVIEWS_PER_PAGE_N: usize = 100;
 /// Reviews are paged (oldest first) at most this many times per pull request.
@@ -339,6 +342,37 @@ fn overflowed(len: usize, ids: impl Iterator<Item = u64>, watermark: u64) -> boo
     len == PER_PAGE_N && ids.into_iter().all(|id| id > watermark)
 }
 
+/// Reads one id-ordered list (newest first) past its first page: page 1, then older pages
+/// while the page just read was full and every item on it is newer than `watermark`. The
+/// flag says the page cap was reached with the list still full and new: items below the
+/// last page read were not seen, and the caller reports the gap. With `deep` false
+/// (first contact) one page is read and nothing is paged.
+async fn fetch_list<T: serde::de::DeserializeOwned>(
+    feed: &impl FeedClient,
+    path: &str,
+    lead: &[(&str, &str)],
+    watermark: u64,
+    deep: bool,
+    id_of: fn(&T) -> u64,
+) -> Result<(Vec<T>, bool), PollError> {
+    let mut all: Vec<T> = get_json(feed, path, lead).await?;
+    let mut full_and_new = all.len() == PER_PAGE_N && all.iter().all(|x| id_of(x) > watermark);
+    let mut page = 1;
+    while deep && full_and_new {
+        if page == LIST_MAX_PAGES {
+            return Ok((all, true));
+        }
+        page += 1;
+        let page_s = page.to_string();
+        let mut query = lead.to_vec();
+        query.push(("page", &page_s));
+        let batch: Vec<T> = get_json(feed, path, &query).await?;
+        full_and_new = batch.len() == PER_PAGE_N && batch.iter().all(|x| id_of(x) > watermark);
+        all.extend(batch);
+    }
+    Ok((all, false))
+}
+
 /// Tags activity (comments, reviews, events) on claimed items `claimed`, after its other tags.
 fn tag_claimed(records: &mut [NewRecord], claimed: &[u64]) {
     if claimed.is_empty() {
@@ -393,20 +427,41 @@ pub async fn poll_repo(
         ],
     )
     .await?;
-    let issue_comments: Vec<Comment> = get_json(
+    // The id-ordered lists are read past page 1 while everything read so far is new, so
+    // a burst larger than one page between polls is read whole instead of being lost
+    // behind the advanced watermarks. First contact reads one page of each.
+    let deep = prev.is_some();
+    let (ic_watermark, rc_watermark, ev_watermark) = match &prev {
+        Some(p) => (p.last_issue_comment_id, p.last_review_comment_id, p.last_event_id),
+        None => (0, 0, 0),
+    };
+    let (issue_comments, ic_cut) = fetch_list(
         feed,
         &format!("{base}/issues/comments"),
         &[("sort", "created"), ("direction", "desc"), ("per_page", PER_PAGE)],
+        ic_watermark,
+        deep,
+        |c: &Comment| c.id,
     )
     .await?;
-    let review_comments: Vec<Comment> = get_json(
+    let (review_comments, rc_cut) = fetch_list(
         feed,
         &format!("{base}/pulls/comments"),
         &[("sort", "created"), ("direction", "desc"), ("per_page", PER_PAGE)],
+        rc_watermark,
+        deep,
+        |c: &Comment| c.id,
     )
     .await?;
-    let events: Vec<Event> =
-        get_json(feed, &format!("{base}/issues/events"), &[("per_page", PER_PAGE)]).await?;
+    let (events, ev_cut) = fetch_list(
+        feed,
+        &format!("{base}/issues/events"),
+        &[("per_page", PER_PAGE)],
+        ev_watermark,
+        deep,
+        |e: &Event| e.id,
+    )
+    .await?;
 
     // Overflow is judged on the raw list, which includes pull requests.
     let issues_len = issues.len();
@@ -462,28 +517,17 @@ pub async fn poll_repo(
             "pulls",
             overflowed(pulls.len(), pulls.iter().map(|p| p.number), prev.last_pr_number),
         ),
-        (
-            "issue_comments",
-            overflowed(
-                issue_comments.len(),
-                issue_comments.iter().map(|c| c.id),
-                prev.last_issue_comment_id,
-            ),
-        ),
-        (
-            "review_comments",
-            overflowed(
-                review_comments.len(),
-                review_comments.iter().map(|c| c.id),
-                prev.last_review_comment_id,
-            ),
-        ),
-        (
-            "events",
-            overflowed(events.len(), events.iter().map(|e| e.id), prev.last_event_id),
-        ),
     ] {
         if full_and_new {
+            records.push(gap_record(repo, list, now_epoch));
+        }
+    }
+    for (list, cut) in [
+        ("issue_comments", ic_cut),
+        ("review_comments", rc_cut),
+        ("events", ev_cut),
+    ] {
+        if cut {
             records.push(gap_record(repo, list, now_epoch));
         }
     }
