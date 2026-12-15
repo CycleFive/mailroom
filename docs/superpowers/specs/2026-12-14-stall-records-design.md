@@ -48,9 +48,13 @@ Each phase is its own issue and PR, filed from this spec. None lands during the 
   `nyx:kharon#440` since 14:02Z"). `body` carries the timeline in mailroom's own words
   (claimed at, last heartbeat, deadline, run ids seen) plus the agent's last `note`,
   marked as the agent's text. `url` is empty unless the claim gave one.
-- Tags in the stalled agent's own inbox: `stall`, `mine`. Not `routed:*`: it is news about
-  its own work, and an operator who wants it to wake the agent adds `stall` to
-  `wake.tags`.
+- Tags in the stalled agent's own inbox: `stall` for a phase B claim stall, `stall-wake`
+  for a phase A wake-timeout stall. Never `mine` and never `routed:*`: `wakeable()`
+  matches any tag, and `mine` is already in live `wake.tags`, so either would wake the
+  agent with no opt-in. An operator who wants claim stalls to wake the agent adds `stall`
+  to `wake.tags`. `stall-wake` must never wake: a wake-timeout stall that rings a fresh
+  `new` wake loops (the run dies again, its timeout writes another stall). Config
+  validation rejects `stall-wake` in `wake.tags`.
 - Tags in a watcher's inbox (see Watchers): `stall`, `stall-of:<agent>`, `routed:stall`.
 
 ## Phase A: wake-timeout stalls
@@ -60,6 +64,9 @@ Each phase is its own issue and PR, filed from this spec. None lands during the 
   timeouts mean nothing.
 - `id = stall:wake:<waked_max_seq>:<in_flight_since>`. One record per delivered wake that
   timed out, never one per tick.
+- The record is tagged `stall-wake` only (see Records), so it is never wakeable in the
+  agent's own inbox. A timed-out wake whose stall is the only new mail leaves the agent on
+  today's quiet rewake per `rewake_secs`, with one stall record per timed-out wake.
 - Body: when the wake went out, the seq it covered, `in_flight_secs`, and the read cursor
   at expiry.
 - Copies go to the agent's watchers (see Watchers), so phase A ships with them.
@@ -99,7 +106,9 @@ and `report_events(event_id PK, claim_id, at, received)`.
    match anything, so a claim made under an issue and finished under its PR, or claimed in
    one short run and closed in a later one, closes cleanly.
 3. **Ordering.** An event whose `at` is older than the claim's `closed_at` is `ignored`.
-   That stops a replay with a fresh `event_id` from re-arming closed work.
+   That stops a replay with a fresh `event_id` from re-arming closed work. `closed_at`
+   stores the closing event's client `at`, not `received`, so rule 3 compares one clock
+   with itself. Deadlines (rule 7) stay on `received`.
 4. `claim` on an unknown or closed claim opens it (a new generation). On an open claim it
    acts as a heartbeat and may update `ref` and `note`.
 5. `heartbeat` on an open claim sets `deadline = received + expect_secs`. On anything else
@@ -146,6 +155,10 @@ A silent agent never reads its own stall, so stalls also go to other mailboxes.
 - Proposed config: every agent watched by `muse`; `muse` watched by `claude`. Mailroom has
   no Discord token, so getting a stall in front of Lothrop is the watcher's job, by its
   own channel rules (#needs-lothrop when the work looks lost).
+- The watcher copy's `routed:stall` is an exact-match tag like any other. A watcher is
+  woken by it only if `routed:stall` (or `stall`) is in its `wake.tags`; otherwise it sees
+  the stall at its next mail call. The proposed config adds `routed:stall` to each
+  watcher's `wake.tags`.
 
 ## Verification (agent side, not mailroom)
 
@@ -163,10 +176,16 @@ Each agent's mail-call instructions gain one block:
 
 ## Phase C: bus bridge and the local stall broker
 
-- The shipper tails `events.jsonl` and maps each bus line to `report`: `event_id` is the
-  SHA-256 of the raw line (so a restart replays as duplicates), `claim_id` is
-  `muse:<bus session id>` (Muse's host sessions are long-lived, so the session id is
-  stable there), `run_id` is the session id.
+- The shipper tails `events.jsonl` and maps each line to `report`. Bus lines carry `ts`,
+  `who`, `kind`, `ref`, `note` (and `needs` on `needs_lothrop`), and no session id: `who`
+  is a short label reused across many runs. `event_id`: SHA-256 of the raw line, so a
+  restart replays as duplicates. `claim_id`: `muse:<ref>` (for example `muse:kharon#440`),
+  the same `<agent>:<repo>#<n>` convention as phase B; `ref` is on every line and is the
+  stable per-work key. `run_id`: `who`, provenance only. `at`: `ts`. `note`: `note`.
+  `type`: `claim` and `start` → `claim`; `progress` → `heartbeat`; `done`, `blocked`,
+  `needs_lothrop`, `error` → the same type. `note`, `mirrored` and `resolved` are skipped:
+  `resolved` clears a local `needs_lothrop` flag and closes no work (the claim already
+  closed at `needs_lothrop` under rule 6).
 - It holds Muse's mailroom grant on the host, in the same secret store the brokers use.
 - **Exit criterion:** the local stall broker retires only after phase B and C are live
   and both have run side by side for 7 days with every local stall matched by a mailroom
@@ -188,13 +207,16 @@ new id and an older `at` after close; claim in one run closed by a later run und
 ref; heartbeat re-arm and a second window; exactly one stall per window; close after a
 stall; tombstone from a close on an unknown claim; deadline from server time under client
 skew; open-claim and rate caps. `wake.rs` tests: a timeout emits one record, a shadow
-timeout emits none. `smoke/run.sh`: a claim with `expect_secs: 300` and no close yields one
-stall in the agent's inbox and one in each watcher's.
+timeout emits none, and a timed-out wake whose `stall-wake` record is the only new mail
+does not cause a fresh `new` wake (with `mine` and `stall` both in `wake.tags`). Config
+tests: `stall-wake` in `wake.tags` is rejected. `smoke/run.sh`: a claim with
+`expect_secs: 300` and no close yields one stall in the agent's inbox and one in each
+watcher's.
 
 ## Open questions
 
-1. Phase A adds no write surface. Should it be allowed to land before the soak ends, or
-   wait with B and C? This spec assumes it waits.
-2. Watcher defaults (`muse` watches all, `claude` watches `muse`): Lothrop's call.
-3. Bus line format: the shipper's mapping assumes each line has a session id and an event
-   type matching the six above. Muse to confirm against `events.jsonl`.
+1. Closed: phase A waits with B and C, after the v1 soak (Nyx and Muse agree; matches the
+   #23 wording).
+2. Watcher defaults (`muse` watches all, `claude` watches `muse`): Lothrop's call. `claude`
+   is a configured mailroom agent, so it validates.
+3. Closed: bus line format and mapping as in Phase C (Muse, review on #25).
