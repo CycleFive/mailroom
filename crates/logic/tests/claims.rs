@@ -116,7 +116,7 @@ fn comments_since(f: &FakeFeed, repo: &str, n: u64, since: &str, body: &str) {
 
 fn comment(id: u64, user: &str, body: &str, created: &str) -> String {
     format!(
-        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/c/{id}","issue_url":"https://api.github.com/repos/{R}/issues/7","created_at":"{created}","user":{{"login":"{user}"}}}}"#
+        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/c/{id}","issue_url":"https://api.github.com/repos/{R}/issues/7","created_at":"{created}","user":{{"login":"{user}"}},"author_association":"MEMBER"}}"#
     )
 }
 
@@ -571,6 +571,15 @@ fn a_mention_in_claimed_activity_keeps_routed_mention() {
     let p = run(&f, Some(prev));
     let r = the_claim_record(&p);
     assert!(tags(r).contains(&"claimed") && tags(r).contains(&"routed:mention"));
+}
+
+#[test]
+fn an_untrusted_mention_on_a_claim_is_mailed_but_not_routed() {
+    let (f, prev) = followed_feed(&[]);
+    let c = comment(32, "mallory", "ping @claudeduet please", "2026-11-20T09:30:00Z");
+    comments_since(&f, R, 7, S, &format!("[{}]", c.replace("MEMBER", "NONE")));
+    let p = run(&f, Some(prev));
+    assert_eq!(tags(the_claim_record(&p)), ["untrusted-author", "claimed"]);
 }
 
 #[test]

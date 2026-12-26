@@ -1,7 +1,7 @@
 //! Mechanical rule engine: decides which records are kept and which extra tags they get.
 
 use crate::config::{Keep, Rule, Then, When};
-use crate::record::{Kind, NewRecord};
+use crate::record::{addresses, Kind, NewRecord, UNTRUSTED_AUTHOR};
 
 /// Rules first to last, then `keep`. Built-in tags are already on the records.
 /// A `gap` record is the only sign that items were skipped, so it bypasses
@@ -26,8 +26,14 @@ fn run_rules(mut record: NewRecord, rules: &[Rule]) -> Option<NewRecord> {
         match &rule.then {
             Then::Drop => return None,
             Then::Tag(tag) => {
-                if !record.tags.contains(tag) {
-                    record.tags.push(tag.clone());
+                // A rule matches text, not trust, so it cannot address the agent either.
+                let tag = if record.untrusted_author && addresses(tag) {
+                    UNTRUSTED_AUTHOR
+                } else {
+                    tag.as_str()
+                };
+                if !record.tags.iter().any(|t| t == tag) {
+                    record.tags.push(tag.to_string());
                 }
             }
         }

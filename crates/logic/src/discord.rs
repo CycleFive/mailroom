@@ -320,6 +320,7 @@ pub async fn poll_channel(
             body: String::new(),
             url: jump_url(guild_id, channel_id, &oldest.to_string()),
             tags: Vec::new(),
+            untrusted_author: false,
         });
     }
 
@@ -358,6 +359,7 @@ pub async fn poll_channel(
             body,
             url: jump_url(guild_id, channel_id, &m.id),
             tags,
+            untrusted_author: false,
         });
     }
 
@@ -388,6 +390,7 @@ pub async fn poll_channel(
                             body: body.clone(),
                             url: jump_url(guild_id, channel_id, message_id),
                             tags: Vec::new(),
+                            untrusted_author: false,
                         });
                     }
                     users.into_iter().map(|u| u.id).collect()

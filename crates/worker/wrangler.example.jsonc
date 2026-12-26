@@ -62,6 +62,7 @@
               // "repos" may be empty. org: GitHub login; tag: 1-32 chars of a-z, 0-9, '-'.
               // Optional "trusted_labelers": logins ("name" or "name[bot]") whose labels count
               // whatever access GitHub reports; an app's bot is untrusted unless listed here.
+              // The same list says which bots' comments may mention this agent.
               "labels": { "org": "your-org", "tag": "claude", "trusted_labelers": ["your-other-agent[bot]"] }
             }
           ]

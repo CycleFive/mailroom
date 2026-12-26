@@ -223,6 +223,7 @@ fn item_gap(repo: &str, n: u64, list: &str, title: String, stamp: &str, now_epoc
         ),
         url: format!("https://github.com/{repo}/issues/{n}"),
         tags: Vec::new(),
+        untrusted_author: false,
     }
 }
 
@@ -244,6 +245,7 @@ fn closing_note(repo: &str, number: &str, key: &str, claim: &Claim, why: &str, n
         body: claim.title.clone(),
         url: claim.url.clone(),
         tags: vec!["released".to_string()],
+        untrusted_author: false,
     }
 }
 
@@ -299,6 +301,7 @@ pub async fn poll_claims(
             ),
             url: format!("https://github.com/{org}"),
             tags: Vec::new(),
+            untrusted_author: false,
         });
     }
 

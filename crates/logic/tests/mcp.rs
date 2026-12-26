@@ -29,6 +29,7 @@ fn canned_record() -> Record {
             body: "B".into(),
             url: "u".into(),
             tags: vec!["mine".into()],
+            untrusted_author: false,
         },
     }
 }

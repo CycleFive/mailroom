@@ -14,6 +14,7 @@ fn rec(kind: Kind, actor: &str, body: &str, tags: &[&str]) -> NewRecord {
         body: body.into(),
         url: String::new(),
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        untrusted_author: false,
     }
 }
 
@@ -153,4 +154,19 @@ fn gap_record_bypasses_rules_and_keep() {
     }];
     // untouched: not even tagged by a rule
     assert_eq!(apply(vec![gap.clone()], &by_actor, Keep::All), vec![gap]);
+}
+
+#[test]
+fn a_rule_gives_untrusted_text_no_tag_that_addresses_the_agent() {
+    let mut r = rec(Kind::IssueComment, "mallory", "hi", &[]);
+    r.untrusted_author = true;
+    let any = When::default;
+    let rules = [
+        tag_rule(any(), "routed:mention"),
+        tag_rule(any(), "mine"),
+        tag_rule(any(), "routed:anything"),
+        tag_rule(any(), "topic"),
+    ];
+    let out = apply(vec![r], &rules, Keep::Tagged);
+    assert_eq!(out[0].tags, ["untrusted-author", "topic"]);
 }
