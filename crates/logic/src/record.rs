@@ -37,6 +37,10 @@ pub struct NewRecord {
     pub body: String,
     pub url: String,
     pub tags: Vec<String>,
+    /// The text was written by someone who is not trusted, so no tag may address the agent
+    /// with it. Only read while filtering: it is neither stored nor shown.
+    #[serde(skip)]
+    pub untrusted_author: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -45,6 +49,15 @@ pub struct Record {
     pub ts_ingest: String,
     #[serde(flatten)]
     pub new: NewRecord,
+}
+
+/// Stands in for the tags that address the agent (see [`addresses`]) on text whose author is
+/// not trusted. The record is kept, but it does not call for attention.
+pub const UNTRUSTED_AUTHOR: &str = "untrusted-author";
+
+/// Whether `tag` tells the agent that a record is for it: any `routed:` tag, and `mine`.
+pub fn addresses(tag: &str) -> bool {
+    tag.starts_with("routed:") || tag == "mine"
 }
 
 /// At most `max` chars; when cut, `suffix` is appended after the cut.

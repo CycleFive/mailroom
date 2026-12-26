@@ -121,6 +121,7 @@ pub struct LabelRouting {
     pub tag: String,
     /// Logins whose labels count whatever access GitHub reports for them: the way to let
     /// an app's bot (`name[bot]`), which GitHub gives no role, hand work to this mailbox.
+    /// Text by these logins may also address the agent, whatever GitHub reports for its author.
     #[serde(default)]
     pub trusted_labelers: Vec<String>,
 }

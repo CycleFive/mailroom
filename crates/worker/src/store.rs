@@ -88,6 +88,7 @@ impl InboxRow {
                 body: self.body,
                 url: self.url,
                 tags,
+                untrusted_author: false,
             },
         })
     }

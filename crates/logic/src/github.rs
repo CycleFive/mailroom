@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::GithubSource;
+use crate::config::{GithubSource, LabelRouting};
 use crate::feed::{get_json, FeedClient, Identity, Poll, PollError};
-use crate::record::{truncate, Kind, NewRecord, Src};
+use crate::record::{truncate, Kind, NewRecord, Src, UNTRUSTED_AUTHOR};
 use crate::time::{epoch, iso};
 
 const PER_PAGE: &str = "50";
@@ -70,6 +70,8 @@ struct Item {
     #[serde(default)]
     user: User,
     #[serde(default)]
+    author_association: String,
+    #[serde(default)]
     assignees: Vec<User>,
     #[serde(default)]
     labels: Vec<Label>,
@@ -94,6 +96,8 @@ pub(crate) struct Comment {
     pub(crate) created_at: String,
     #[serde(default)]
     pub(crate) user: User,
+    #[serde(default)]
+    pub(crate) author_association: String,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +113,8 @@ pub(crate) struct Review {
     pub(crate) submitted_at: Option<String>,
     #[serde(default)]
     pub(crate) user: User,
+    #[serde(default)]
+    pub(crate) author_association: String,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +165,7 @@ pub(crate) struct Ctx<'a> {
     skip_self: bool,
     mention: String,
     review_label: Option<&'a str>,
+    labels: Option<&'a LabelRouting>,
     pub(crate) mine_numbers: Vec<u64>,
 }
 
@@ -177,6 +184,7 @@ impl<'a> Ctx<'a> {
             skip_self: opts.skip_self,
             mention: format!("@{slug}").to_lowercase(),
             review_label: opts.review_label.as_deref(),
+            labels: opts.labels.as_ref(),
             mine_numbers,
         }
     }
@@ -186,7 +194,36 @@ impl<'a> Ctx<'a> {
         self.skip_self && login == self.bot
     }
 
-    pub(crate) fn mentions_me(&self, body: &Option<String>) -> bool {
+    /// Whether text by `login` may address the agent: GitHub reports the author as an owner,
+    /// member or collaborator, or the login is on the source's own list. A contributor is not
+    /// enough, since one merged pull request makes anyone that. A missing association is
+    /// untrusted.
+    fn trusts(&self, login: &str, association: &str) -> bool {
+        matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
+            || self.labels.is_some_and(|l| l.trusts(login))
+    }
+
+    /// Adds the tags that text by `login` earns: `mine` when it is on the agent's own item,
+    /// `routed:mention` when it names the agent. From an untrusted author it earns
+    /// `untrusted-author` in their place.
+    fn address(&self, r: &mut NewRecord, login: &str, association: &str, body: &Option<String>, mine: bool) {
+        let mention = self.mentions_me(body);
+        r.untrusted_author = !self.trusts(login, association);
+        if r.untrusted_author {
+            if mine || mention {
+                r.tags.push(UNTRUSTED_AUTHOR.to_string());
+            }
+            return;
+        }
+        if mine {
+            r.tags.push("mine".to_string());
+        }
+        if mention {
+            r.tags.push("routed:mention".to_string());
+        }
+    }
+
+    fn mentions_me(&self, body: &Option<String>) -> bool {
         body.as_deref()
             .is_some_and(|b| b.to_lowercase().contains(&self.mention))
     }
@@ -207,6 +244,7 @@ impl<'a> Ctx<'a> {
             body: String::new(),
             url: String::new(),
             tags: Vec::new(),
+            untrusted_author: false,
         }
     }
 }
@@ -222,12 +260,8 @@ pub(crate) fn issue_comment_record(ctx: &Ctx, c: &Comment, number: u64) -> NewRe
     );
     r.body = excerpt(&c.body);
     r.url = c.html_url.clone();
-    if ctx.mine_numbers.contains(&number) {
-        r.tags.push("mine".to_string());
-    }
-    if ctx.mentions_me(&c.body) {
-        r.tags.push("routed:mention".to_string());
-    }
+    let mine = ctx.mine_numbers.contains(&number);
+    ctx.address(&mut r, &c.user.login, &c.author_association, &c.body, mine);
     r
 }
 
@@ -242,12 +276,8 @@ pub(crate) fn review_comment_record(ctx: &Ctx, c: &Comment, number: u64) -> NewR
     );
     r.body = excerpt(&c.body);
     r.url = c.html_url.clone();
-    if ctx.mine_numbers.contains(&number) {
-        r.tags.push("mine".to_string());
-    }
-    if ctx.mentions_me(&c.body) {
-        r.tags.push("routed:mention".to_string());
-    }
+    let mine = ctx.mine_numbers.contains(&number);
+    ctx.address(&mut r, &c.user.login, &c.author_association, &c.body, mine);
     r
 }
 
@@ -263,12 +293,8 @@ pub(crate) fn review_record(ctx: &Ctx, v: &Review, submitted: &str, number: u64,
     r.title = v.state.clone();
     r.body = excerpt(&v.body);
     r.url = v.html_url.clone();
-    if author == ctx.bot {
-        r.tags.push("mine".to_string());
-    }
-    if ctx.mentions_me(&v.body) {
-        r.tags.push("routed:mention".to_string());
-    }
+    let mine = author == ctx.bot;
+    ctx.address(&mut r, &v.user.login, &v.author_association, &v.body, mine);
     r
 }
 
@@ -334,6 +360,7 @@ pub(crate) fn gap_record(repo: &str, list: &str, now_epoch: i64) -> NewRecord {
         ),
         url: format!("https://github.com/{repo}"),
         tags: Vec::new(),
+        untrusted_author: false,
     }
 }
 
@@ -550,9 +577,7 @@ pub async fn poll_repo(
         if i.assignees.iter().any(|a| a.login == bot) {
             r.tags.push("routed:assigned".to_string());
         }
-        if ctx.mentions_me(&i.body) {
-            r.tags.push("routed:mention".to_string());
-        }
+        ctx.address(&mut r, &i.user.login, &i.author_association, &i.body, false);
         records.push(r);
     }
 
@@ -578,9 +603,7 @@ pub async fn poll_repo(
         if p.assignees.iter().any(|a| a.login == bot) {
             r.tags.push("routed:assigned".to_string());
         }
-        if ctx.mentions_me(&p.body) {
-            r.tags.push("routed:mention".to_string());
-        }
+        ctx.address(&mut r, &p.user.login, &p.author_association, &p.body, false);
         records.push(r);
     }
 

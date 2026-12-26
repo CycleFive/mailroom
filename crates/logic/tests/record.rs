@@ -16,6 +16,7 @@ fn record_serializes_in_muse_shape() {
             body: "hi".into(),
             url: "u".into(),
             tags: vec!["routed:mention".into()],
+            untrusted_author: false,
         },
     };
     assert_eq!(

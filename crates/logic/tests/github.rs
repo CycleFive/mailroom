@@ -1,10 +1,12 @@
 mod support;
 
-use mailroom_logic::config::GithubSource;
+use mailroom_logic::config::{GithubSource, Keep, WakeConfig};
 use mailroom_logic::feed::{Identity, Poll, PollError};
+use mailroom_logic::filter::apply;
 use mailroom_logic::github::{poll_repo, GithubState};
 use mailroom_logic::record::{Kind, NewRecord};
 use mailroom_logic::time::epoch;
+use mailroom_logic::wake::{wakeable, Head};
 use pollster::block_on;
 use support::FakeFeed;
 
@@ -67,27 +69,30 @@ fn poll(f: &FakeFeed, prev: Option<GithubState>) -> Poll<GithubState> {
     try_poll(f, &opts(Some("review:claude"), true), prev).unwrap()
 }
 
+/// The fixtures below are written by a member of the organization.
+const TEAM: &str = r#""author_association":"MEMBER""#;
+
 fn issue(n: u64, login: &str, extra: &str) -> String {
     format!(
-        r#"{{"number":{n},"title":"Issue {n}","body":"body {n}","html_url":"https://gh/i/{n}","created_at":"2026-11-18T11:00:00Z","updated_at":"2026-11-18T11:00:00Z","user":{{"login":"{login}"}},"state":"open"{extra}}}"#
+        r#"{{"number":{n},"title":"Issue {n}","body":"body {n}","html_url":"https://gh/i/{n}","created_at":"2026-11-18T11:00:00Z","updated_at":"2026-11-18T11:00:00Z","user":{{"login":"{login}"}},{TEAM},"state":"open"{extra}}}"#
     )
 }
 
 fn pull(n: u64, login: &str, updated: &str, extra: &str) -> String {
     format!(
-        r#"{{"number":{n},"title":"PR {n}","body":"pr body {n}","html_url":"https://gh/p/{n}","created_at":"2026-11-18T11:00:00Z","updated_at":"{updated}","user":{{"login":"{login}"}},"head":{{"ref":"x"}}{extra}}}"#
+        r#"{{"number":{n},"title":"PR {n}","body":"pr body {n}","html_url":"https://gh/p/{n}","created_at":"2026-11-18T11:00:00Z","updated_at":"{updated}","user":{{"login":"{login}"}},{TEAM},"head":{{"ref":"x"}}{extra}}}"#
     )
 }
 
 fn icomment(id: u64, login: &str, body: &str, issue_no: u64, ts: &str) -> String {
     format!(
-        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/c/{id}","issue_url":"https://api.github.com/repos/CycleFive/kharon/issues/{issue_no}","created_at":"{ts}","user":{{"login":"{login}"}}}}"#
+        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/c/{id}","issue_url":"https://api.github.com/repos/CycleFive/kharon/issues/{issue_no}","created_at":"{ts}","user":{{"login":"{login}"}},{TEAM}}}"#
     )
 }
 
 fn rcomment(id: u64, login: &str, body: &str, pr_no: u64) -> String {
     format!(
-        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/rc/{id}","pull_request_url":"https://api.github.com/repos/CycleFive/kharon/pulls/{pr_no}","created_at":"2026-11-18T11:00:00Z","user":{{"login":"{login}"}}}}"#
+        r#"{{"id":{id},"body":"{body}","html_url":"https://gh/rc/{id}","pull_request_url":"https://api.github.com/repos/CycleFive/kharon/pulls/{pr_no}","created_at":"2026-11-18T11:00:00Z","user":{{"login":"{login}"}},{TEAM}}}"#
     )
 }
 
@@ -96,7 +101,7 @@ fn review(id: u64, login: &str, state: &str, submitted: Option<&str>) -> String 
         .map(|s| format!(r#""submitted_at":"{s}""#))
         .unwrap_or_else(|| r#""submitted_at":null"#.to_string());
     format!(
-        r#"{{"id":{id},"state":"{state}","body":"looks good","html_url":"https://gh/r/{id}",{sub},"user":{{"login":"{login}"}}}}"#
+        r#"{{"id":{id},"state":"{state}","body":"looks good","html_url":"https://gh/r/{id}",{sub},"user":{{"login":"{login}"}},{TEAM}}}"#
     )
 }
 
@@ -799,4 +804,163 @@ fn new_issues_and_pull_requests_are_not_tagged_claimed() {
     for r in &p.records {
         assert!(!r.tags.iter().any(|t| t == "claimed"), "{} {:?}", r.id, r.tags);
     }
+}
+
+/// The same fixture with GitHub reporting `association` for its author.
+fn by_association(fixture: &str, association: &str) -> String {
+    assert!(fixture.contains(TEAM));
+    fixture.replace(TEAM, &format!(r#""author_association":"{association}""#))
+}
+
+const MENTION: &str = "@claudeduet look";
+
+/// One poll holding a mention by `login` in every kind of text: an issue, a pull request,
+/// an issue comment, a review comment and a review, the last three on someone else's items.
+fn mentions_everywhere(login: &str, association: &str, o: &GithubSource) -> Vec<NewRecord> {
+    let f = feed();
+    let as_them = |fixture: String| list(&[by_association(&fixture, association)]);
+    f.on(ISSUES, &as_them(issue(7, login, "").replace("body 7", MENTION)));
+    let pr = pull(8, login, "2026-11-18T11:00:00Z", "").replace("pr body 8", MENTION);
+    f.on(PULLS, &as_them(pr));
+    f.on(
+        ICOMMENTS,
+        &as_them(icomment(101, login, MENTION, 3, "2026-11-18T11:00:00Z")),
+    );
+    f.on(RCOMMENTS, &as_them(rcomment(102, login, MENTION, 3)));
+    f.on(
+        "/repos/CycleFive/kharon/pulls/8/reviews?per_page=100&page=1",
+        &as_them(review(1, login, "COMMENTED", Some("2026-11-18T11:00:00Z")).replace("looks good", MENTION)),
+    );
+    let records = try_poll(&f, o, Some(state())).unwrap().records;
+    assert_eq!(records.len(), 5);
+    records
+}
+
+fn opts_trusting(login: &str) -> GithubSource {
+    serde_json::from_str(&format!(
+        r#"{{"broker":"B","repos":["{R}"],"labels":{{"org":"CycleFive","tag":"claude","trusted_labelers":["{login}"]}}}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_mention_by_an_owner_member_or_collaborator_is_routed() {
+    for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
+        for r in mentions_everywhere("alice", association, &opts(None, true)) {
+            assert_eq!(tags(&r), ["routed:mention"], "{association} {}", r.id);
+        }
+    }
+}
+
+#[test]
+fn a_mention_by_anyone_else_is_kept_but_not_routed() {
+    for association in [
+        "CONTRIBUTOR",
+        "FIRST_TIME_CONTRIBUTOR",
+        "FIRST_TIMER",
+        "MANNEQUIN",
+        "NONE",
+        "",
+    ] {
+        for r in mentions_everywhere("mallory", association, &opts(None, true)) {
+            assert_eq!(tags(&r), ["untrusted-author"], "{association:?} {}", r.id);
+            assert_eq!(r.body, MENTION);
+        }
+    }
+}
+
+#[test]
+fn a_missing_association_is_untrusted() {
+    let f = feed();
+    let c = icomment(101, "mallory", MENTION, 3, "2026-11-18T11:00:00Z");
+    f.on(ICOMMENTS, &list(&[c.replace(&format!(",{TEAM}"), "")]));
+    let p = poll(&f, Some(state()));
+    assert_eq!(tags(&p.records[0]), ["untrusted-author"]);
+}
+
+#[test]
+fn a_listed_login_is_trusted_whatever_its_association() {
+    let o = opts_trusting("Other-Agent[bot]");
+    for association in ["CONTRIBUTOR", "NONE"] {
+        for r in mentions_everywhere("other-agent[bot]", association, &o) {
+            assert_eq!(tags(&r), ["routed:mention"], "{association} {}", r.id);
+        }
+        // The list holds whole logins: a user cannot stand in for the app of that name.
+        for r in mentions_everywhere("other-agent", association, &o) {
+            assert_eq!(tags(&r), ["untrusted-author"], "{association} {}", r.id);
+        }
+    }
+}
+
+#[test]
+fn untrusted_text_on_the_bots_own_item_is_not_mine() {
+    let f = feed();
+    let theirs = |fixture: String| by_association(&fixture, "NONE");
+    with_reviews(
+        &f,
+        &[theirs(review(
+            1,
+            "mallory",
+            "COMMENTED",
+            Some("2026-11-18T11:00:00Z"),
+        ))],
+    );
+    f.on(
+        ICOMMENTS,
+        &list(&[
+            theirs(icomment(101, "mallory", "hi", 4, "2026-11-18T11:00:00Z")),
+            theirs(icomment(102, "mallory", MENTION, 4, "2026-11-18T11:00:00Z")),
+        ]),
+    );
+    f.on(RCOMMENTS, &list(&[theirs(rcomment(103, "mallory", "hi", 4))]));
+    let p = poll(&f, Some(state()));
+    assert_eq!(p.records.len(), 4);
+    for r in &p.records {
+        assert_eq!(tags(r), ["untrusted-author"], "{}", r.id);
+    }
+}
+
+#[test]
+fn untrusted_text_that_was_not_for_the_agent_stays_untagged() {
+    let f = feed();
+    let c = icomment(101, "mallory", "hello", 3, "2026-11-18T11:00:00Z");
+    f.on(ICOMMENTS, &list(&[by_association(&c, "NONE")]));
+    let p = poll(&f, Some(state()));
+    assert!(p.records[0].tags.is_empty());
+}
+
+#[test]
+fn a_rule_cannot_route_untrusted_text() {
+    let mut o = opts(None, true);
+    o.rules = serde_json::from_str(
+        r#"[{"when":{"body_contains":["@second-handle"]},"then":{"tag":"routed:mention"}}]"#,
+    )
+    .unwrap();
+    for (association, want) in [("MEMBER", "routed:mention"), ("NONE", "untrusted-author")] {
+        let f = feed();
+        let c = icomment(101, "someone", "@second-handle hi", 3, "2026-11-18T11:00:00Z");
+        f.on(ICOMMENTS, &list(&[by_association(&c, association)]));
+        let records = try_poll(&f, &o, Some(state())).unwrap().records;
+        let kept = apply(records, &o.rules, Keep::Tagged);
+        assert_eq!(tags(&kept[0]), [want]);
+    }
+}
+
+#[test]
+fn an_untrusted_mention_does_not_wake() {
+    let wake: WakeConfig =
+        serde_json::from_str(r#"{"tags":["routed:mention","routed:reply","mine"]}"#).unwrap();
+    let heads = |association: &str| -> Vec<Head> {
+        mentions_everywhere("someone", association, &opts(None, true))
+            .into_iter()
+            .zip(1..)
+            .map(|(r, seq)| Head {
+                seq,
+                tags: r.tags,
+                ingested: 0,
+            })
+            .collect()
+    };
+    assert_eq!(wakeable(&heads("MEMBER"), &wake).len(), 5);
+    assert!(wakeable(&heads("NONE"), &wake).is_empty());
 }
