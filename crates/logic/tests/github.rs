@@ -45,6 +45,7 @@ fn state() -> GithubState {
         last_review_comment_id: 100,
         last_event_id: 100,
         last_check_at: LAST_CHECK.into(),
+        heads: Default::default(),
     }
 }
 
@@ -141,6 +142,7 @@ fn first_contact_sets_watermarks_and_emits_nothing() {
             last_review_comment_id: 66,
             last_event_id: 77,
             last_check_at: "2026-11-18T11:59:00Z".into(),
+            heads: Default::default(),
         }
     );
     assert!(f.calls().iter().all(|c| !c.contains("/reviews")));

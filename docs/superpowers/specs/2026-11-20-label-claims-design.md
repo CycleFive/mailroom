@@ -133,7 +133,8 @@ an untrusted claim.
      check the labeler's trust and write the *claim record* (below).
    - If the claim is trusted and its repository is not one of the source's `repos`,
      write the item's new activity since the claim's mark: events, comments, and for a
-     pull request review comments and reviews (all paged, with a `gap` record when cut),
+     pull request review comments and reviews (all paged, with a `gap` record when cut)
+     and a move of its head commit (added 2026-12-28, mailroom#33),
      in the same form and with the same record ids as the per-repo poll, each tagged
      `claimed`. A new claim's mark is the time of the trusted label event (or of the
      reopen, below), so what was said right after the hand-over is mailed and nothing
@@ -168,6 +169,7 @@ sources.
 | claim, trusted | `event` | `gh:<repo>:claim:<event id>` | `labeled <label>` | `routed:assigned` for `assigned:<tag>`, `routed:review` for `review:<tag>` |
 | claim, untrusted | `event` | same | same | `untrusted-label` |
 | claim, after a reopen | `event` | `gh:<repo>:claim:<event id>:<reopened event id>` | same | as the label's claim record |
+| new head on a trusted claim (a pull request) | `event` | `gh:<repo>:head:<n>:<new commit>:<push id>` | `head moved to <commit>` | `routed:head`, `claimed` |
 | activity on a trusted claim | as the per-repo poll | as the per-repo poll | as the per-repo poll | `claimed`, plus `routed:mention` and `mine` as today |
 | closing note | `event` | `gh:<repo>:release:<n>:<latest claim event id>` | `released: closed`, `released: label removed` or `released: gone` | `released` |
 

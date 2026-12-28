@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{GithubSource, LabelRouting};
 use crate::feed::{get_json, FeedClient, FeedError, Identity, Poll, PollError};
 use crate::github::{
-    event_record, gap_record, issue_comment_record, review_comment_record, review_record, Comment, Ctx,
-    Event, Label, Review, User,
+    event_record, gap_record, head_record, issue_comment_record, review_comment_record, review_record,
+    Comment, Ctx, Event, Head, Label, Review, User,
 };
 use crate::record::{Kind, NewRecord, Src};
 use crate::time::{epoch, iso};
@@ -51,6 +51,9 @@ pub struct Claim {
     /// Id of the latest `reopened` event after the claim's latest label event; 0 when none.
     #[serde(default)]
     pub reopened_event: u64,
+    /// The last seen head commit of a pull request that only this poll follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// The latest `labeled` event handled for one label, and whether its labeler was trusted.
@@ -116,6 +119,15 @@ struct Looked {
     labels: Vec<Label>,
     #[serde(default)]
     pull_request: Option<IgnoredAny>,
+}
+
+/// A pull request read on its own.
+#[derive(Deserialize)]
+struct Pull {
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    head: Option<Head>,
 }
 
 #[derive(Deserialize)]
@@ -388,6 +400,7 @@ pub async fn poll_claims(
             label_events: BTreeMap::new(),
             trusted: false,
             reopened_event: 0,
+            head: None,
         });
         claim.title = item.title.clone();
         claim.url = item.html_url.clone();
@@ -589,6 +602,19 @@ pub async fn poll_claims(
                 records.push(claimed(issue_comment_record(&ctx, cm, n)));
             }
             if item.pull_request.is_some() {
+                // In a watched repository the per-repo poll sees the head.
+                if !watched {
+                    let pull: Pull = get_json(feed, &format!("/repos/{repo}/pulls/{n}"), &[]).await?;
+                    if let Some(head) = pull.head.filter(|h| !h.sha.is_empty()) {
+                        // What the claim was handed over at is where it starts.
+                        let old = claim.head.replace(head.sha.clone()).filter(|_| !turned);
+                        if let Some(old) = old.filter(|old| *old != head.sha) {
+                            let url = &item.html_url;
+                            let r = head_record(feed, &ctx, n, url, &old, &head, &pull.updated_at).await;
+                            records.extend(r.map(claimed));
+                        }
+                    }
+                }
                 let (rcs, cut) = paged::<Comment>(
                     feed,
                     &format!("/repos/{repo}/pulls/{n}/comments"),

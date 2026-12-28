@@ -1,5 +1,7 @@
 //! Polls one GitHub repository: new issues, pull requests, comments, reviews and events.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GithubSource, LabelRouting};
@@ -21,6 +23,10 @@ const BODY_MAX: usize = 600;
 const BODY_SUFFIX: &str = " [...]";
 /// `last_check_at` is stored this many seconds early so nothing falls between polls.
 const OVERLAP_SECS: i64 = 60;
+/// The branch's latest pushes read to tell who moved a head.
+const PUSHES: &str = "30";
+/// A pull request's head commit changed: earlier verdicts do not cover the new one.
+pub const HEAD_TAG: &str = "routed:head";
 const EVENT_KINDS: [&str; 6] = [
     "assigned",
     "labeled",
@@ -39,6 +45,9 @@ pub struct GithubState {
     pub last_event_id: u64,
     /// ISO time of the last successful poll, stored 60 s early.
     pub last_check_at: String,
+    /// The last seen head commit of each open pull request, by number.
+    #[serde(default)]
+    pub heads: BTreeMap<u64, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -51,6 +60,38 @@ pub(crate) struct User {
 pub(crate) struct Label {
     #[serde(default)]
     pub(crate) name: String,
+}
+
+/// The head of a pull request.
+#[derive(Deserialize)]
+pub(crate) struct Head {
+    #[serde(default)]
+    pub(crate) sha: String,
+    #[serde(default, rename = "ref")]
+    branch: String,
+    /// The repository of the branch: another one for a fork, null when that is gone.
+    #[serde(default)]
+    repo: Option<HeadRepo>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepo {
+    #[serde(default)]
+    full_name: String,
+}
+
+/// An entry of a repository's activity: one push to a branch.
+#[derive(Deserialize)]
+struct Push {
+    id: u64,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+    #[serde(default)]
+    timestamp: String,
+    #[serde(default)]
+    actor: Option<User>,
 }
 
 /// An entry of `/issues` or `/pulls`; the fields not present on one are defaulted.
@@ -79,6 +120,10 @@ struct Item {
     requested_reviewers: Vec<User>,
     #[serde(default)]
     pull_request: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    head: Option<Head>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +390,79 @@ pub(crate) fn event_record(ctx: &Ctx, e: &Event, number: u64, url: &str, author:
     Some(r)
 }
 
+/// The record that the head of pull request `number` (at `url`) moved from `old` to where
+/// `head` is now, with who pushed; `None` when only the bot itself did and that is skipped.
+/// GitHub's pull request does not say who pushed, so the branch's pushes are read. When they
+/// cannot be, or do not show this move (a fork's branch), the record names nobody: it is
+/// better mailed than lost.
+pub(crate) async fn head_record(
+    feed: &impl FeedClient,
+    ctx: &Ctx<'_>,
+    number: u64,
+    url: &str,
+    old: &str,
+    head: &Head,
+    updated_at: &str,
+) -> Option<NewRecord> {
+    let ours = head
+        .repo
+        .as_ref()
+        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(ctx.repo));
+    let pushes: Vec<Push> = if ours && !head.branch.is_empty() {
+        get_json(
+            feed,
+            &format!("/repos/{}/activity", ctx.repo),
+            &[
+                ("ref", &format!("refs/heads/{}", head.branch)),
+                ("per_page", PUSHES),
+            ],
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Newest first: the push that made the new head, back to the one that left the old head.
+    let mut span: Vec<&Push> = Vec::new();
+    for p in pushes.iter().skip_while(|p| p.after != head.sha) {
+        if p.after == old {
+            break;
+        }
+        span.push(p);
+        if p.before == old {
+            break;
+        }
+    }
+    let login = |p: &Push| p.actor.as_ref().map_or(String::new(), |a| a.login.clone());
+    let push = match span.iter().find(|p| !ctx.skips(&login(p))) {
+        Some(p) => Some(*p),
+        None if span.is_empty() => None,
+        None => return None,
+    };
+    let (id, ts, actor) = match push {
+        Some(p) if !p.timestamp.is_empty() => (p.id.to_string(), p.timestamp.as_str(), login(p)),
+        _ => (old.to_string(), updated_at, String::new()),
+    };
+    let mut r = ctx.record(
+        Kind::Event,
+        format!("head:{number}:{}:{id}", head.sha),
+        ts,
+        &actor,
+        number,
+    );
+    r.title = format!("head moved to {}", truncate(&head.sha, 7, ""));
+    r.body = format!(
+        "{old} -> {}. Verdicts on the old commit do not cover the new one.",
+        head.sha
+    );
+    r.url = url.to_string();
+    r.tags.push(HEAD_TAG.to_string());
+    if ctx.mine_numbers.contains(&number) {
+        r.tags.push("mine".to_string());
+    }
+    Some(r)
+}
+
 /// A `gap` record: `list` of `repo` may have skipped items.
 pub(crate) fn gap_record(repo: &str, list: &str, now_epoch: i64) -> NewRecord {
     NewRecord {
@@ -514,6 +632,24 @@ pub async fn poll_repo(
     let seen_event = max_of(&mut events.iter().map(|e| e.id));
     let last_check_at = iso(now_epoch - OVERLAP_SECS);
 
+    // The heads of the open pull requests, and those that are not where they were. One seen for
+    // the first time only sets its position.
+    let mut heads = prev.as_ref().map_or_else(BTreeMap::new, |p| p.heads.clone());
+    let mut moved: Vec<(&Item, &Head, String)> = Vec::new();
+    for p in &pulls {
+        let Some(head) = p.head.as_ref().filter(|h| !h.sha.is_empty()) else {
+            continue;
+        };
+        if p.state == "closed" {
+            heads.remove(&p.number);
+            continue;
+        }
+        match heads.insert(p.number, head.sha.clone()) {
+            Some(old) if old != head.sha => moved.push((p, head, old)),
+            _ => {}
+        }
+    }
+
     let Some(prev) = prev else {
         return Ok(Poll {
             records: Vec::new(),
@@ -524,6 +660,7 @@ pub async fn poll_repo(
                 last_review_comment_id: seen_rcomment,
                 last_event_id: seen_event,
                 last_check_at,
+                heads,
             },
         });
     };
@@ -668,6 +805,12 @@ pub async fn poll_repo(
         }
     }
 
+    for (p, head, old) in moved {
+        if claimed.contains(&p.number) || ctx.mine_numbers.contains(&p.number) {
+            records.extend(head_record(feed, &ctx, p.number, &p.html_url, &old, head, &p.updated_at).await);
+        }
+    }
+
     // Stable: ties keep the table's order.
     records.sort_by_key(|r| epoch(&r.ts));
     tag_claimed(&mut records, claimed);
@@ -681,6 +824,7 @@ pub async fn poll_repo(
             last_review_comment_id: prev.last_review_comment_id.max(seen_rcomment),
             last_event_id: prev.last_event_id.max(seen_event),
             last_check_at,
+            heads,
         },
     })
 }
