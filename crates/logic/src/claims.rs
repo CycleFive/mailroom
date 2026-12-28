@@ -141,8 +141,6 @@ struct Looked {
     repository_url: String,
     #[serde(default)]
     labels: Vec<Label>,
-    #[serde(default)]
-    pull_request: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -459,10 +457,8 @@ pub async fn poll_claims(
         if let Some(on) = shown(&assigned) {
             labels.push((assigned.as_str(), on));
         }
-        if item.pull_request.is_some() {
-            if let Some(on) = shown(&review) {
-                labels.push((review.as_str(), on));
-            }
+        if let Some(on) = shown(&review) {
+            labels.push((review.as_str(), on));
         }
         if !labels.is_empty() {
             counted.push(Counted {
@@ -625,11 +621,7 @@ impl<F: FeedClient> Reader<'_, F> {
         };
         // The labels the events say are on: the newest `labeled` event, not cancelled.
         let mut by_events: Vec<(&str, &Event)> = Vec::new();
-        let mut names = vec![assigned.as_str()];
-        if item.pull_request.is_some() {
-            names.push(review.as_str());
-        }
-        for cfg in names {
+        for cfg in [assigned.as_str(), review.as_str()] {
             let Some(on) = evs
                 .iter()
                 .filter(|e| named(e, "labeled", cfg))
@@ -904,7 +896,7 @@ async fn settle_unlisted<F: FeedClient>(
             let why = match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{number}"), &[]).await {
                 Ok(l) => {
                     let has = |name: &str| l.labels.iter().any(|x| x.name.eq_ignore_ascii_case(name));
-                    let counts = has(&assigned) || (l.pull_request.is_some() && has(&review));
+                    let counts = has(&assigned) || has(&review);
                     // A transferred or renamed item answers under its new repository.
                     let here = l
                         .repository_url

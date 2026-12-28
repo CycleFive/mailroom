@@ -112,7 +112,7 @@ Tags the poller adds itself:
 | `routed:mention` | Discord: the message mentions the agent's bot. GitHub: the text contains `@<app slug>` and its author is trusted (see Who may address the agent). |
 | `routed:reply` | Discord: the message replies to one of the bot's messages. |
 | `routed:assigned` | GitHub: the agent is an assignee, or a trusted labeler put `assigned:<tag>` on the item (see Work handed over by label). |
-| `routed:review` | GitHub: the PR carries `review_label` or the agent is a requested reviewer, or a trusted labeler put `review:<tag>` on the PR (see Work handed over by label). |
+| `routed:review` | GitHub: the PR carries `review_label` or the agent is a requested reviewer, or a trusted labeler put `review:<tag>` on the issue or PR (see Work handed over by label). |
 | `mine` | GitHub: an event on an issue or PR the agent authored, or a comment or review there by a trusted author. |
 | `claimed` | GitHub: activity on an item handed to the agent by label (see Work handed over by label). |
 | `released` | GitHub: the closing note of such an item. Drop the claim. |
@@ -364,7 +364,7 @@ A person hands work to an agent by labelling an item. With `labels` set on a Git
 whole organisation, not only `repos`, for two labels:
 
 - `assigned:<tag>` on an open issue or pull request (`assigned:claude`);
-- `review:<tag>` on an open pull request (`review:claude`).
+- `review:<tag>` on an open issue or pull request (`review:claude`).
 
 `<tag>` belongs to one mailbox. The source gets one more poll target,
 `github:<broker>:labels:<org>`, on the source's `every_secs`; `mailbox_info` lists it like
