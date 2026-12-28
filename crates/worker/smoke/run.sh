@@ -6,6 +6,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 port=8797
 base="http://127.0.0.1:$port"
+# What the build should say it is (crates/worker/build.rs).
+commit="$(git -C "$repo" rev-parse HEAD)"
+[ -z "$(git -C "$repo" status --porcelain --untracked-files=no -- crates Cargo.toml Cargo.lock)" ] || commit="$commit-dirty"
 log="$(mktemp)"
 state="$(mktemp -d)" # fresh Durable Object storage on every run
 
@@ -102,6 +105,9 @@ n="$(call beta read_mail '{}' | payload | jq '.records | length')"
 
 # 4. mailbox_info
 info="$(call alpha mailbox_info '{}' | payload)"
+want="$("$repo/scripts/version.py")"
+[ "$(jq -r '.version' <<<"$info")" = "$want" ] || fail "version is not $want: $info"
+[ "$(jq -r '.commit' <<<"$info")" = "$commit" ] || fail "commit is not $commit: $info"
 bad="$(jq -c '.sources[0].targets[] | select(.target=="discord:FEED:30000")' <<<"$info")"
 [ "$(jq '.last_error != null and .last_ok == null' <<<"$bad")" = true ] || fail "target 30000 status: $bad"
 good="$(jq -c '.sources[0].targets[] | select(.target=="discord:FEED:10000")' <<<"$info")"

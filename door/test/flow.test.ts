@@ -5,6 +5,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { VERSION } from "../src/auth";
 import worker, { resetAgentCache } from "../src/index";
 import type { Env } from "../src/env";
 import { CLIENT_ID, FakeCore, MemoryKV } from "./fakes";
@@ -184,7 +185,7 @@ describe("address per agent", () => {
   });
 
   it("serves a banner", async () => {
-    expect(await (await call(env(), "/")).text()).toBe(`mailroom 0.5.0: the MCP address of a mailbox is ${BASE}/<agent>/mcp\n`);
+    expect(await (await call(env(), "/")).text()).toBe(`mailroom ${VERSION}: the MCP address of a mailbox is ${BASE}/<agent>/mcp\n`);
   });
 
   it("keeps the authorization server metadata", async () => {

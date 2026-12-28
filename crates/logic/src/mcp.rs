@@ -76,6 +76,9 @@ pub struct MailboxInfo {
     pub agent: String,
     pub signed_in_as: String,
     pub version: &'static str,
+    /// The git commit the running build was made from; `-dirty` when files it reads were
+    /// changed and not committed, `unknown` when it was not built in a git checkout.
+    pub commit: &'static str,
     pub cursor: i64,
     pub last_seq: i64,
     pub unread: i64,

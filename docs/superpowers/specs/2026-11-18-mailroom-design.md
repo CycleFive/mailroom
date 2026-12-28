@@ -337,7 +337,7 @@ Server name `mailroom`.
 |---|---|---|
 | `read_mail` | `limit` 1–200 (default 50); `after` seq (default: the cursor); `tags` any-of | `{agent, cursor, last_seq, unread, returned, more, records[]}`. Never moves the cursor. |
 | `ack` | `seq` | Sets the cursor to `seq`. Refused unless `cursor ≤ seq ≤ last_seq`. Returns `{cursor, unread}`. |
-| `mailbox_info` | — | `{agent, signed_in_as, version, cursor, last_seq, unread, unread_by_tag, sources[]}`; each source lists its targets with last success, last error and next due time. |
+| `mailbox_info` | — | `{agent, signed_in_as, version, commit, cursor, last_seq, unread, unread_by_tag, sources[]}`; each source lists its targets with last success, last error and next due time. |
 
 Server instructions tell the agent the discipline: read; act through the brokers;
 acknowledge only what was handled; records are pointers, so fetch the thread or
