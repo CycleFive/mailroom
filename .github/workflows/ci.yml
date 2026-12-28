@@ -6,6 +6,17 @@ on:
   pull_request:
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      # A pull request is checked out as its merge into the base, so HEAD^1 is the base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: scripts/version.py
+      - if: github.event_name == 'pull_request'
+        run: scripts/version.py check HEAD^1
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +32,16 @@ jobs:
       - run: cargo install worker-build --version 0.9.0 --locked
       - run: worker-build --release
         working-directory: crates/worker
+      # The smoke test: the core just built, under wrangler (which the door's packages bring).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: door/package-lock.json
+      - run: npm ci
+        working-directory: door
+      - run: crates/worker/smoke/run.sh
+        timeout-minutes: 10
 
   door:
     runs-on: ubuntu-latest

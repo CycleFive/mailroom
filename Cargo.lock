@@ -363,7 +363,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "mailroom-logic"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "mailroom-worker"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "mailroom-logic",

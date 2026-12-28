@@ -150,7 +150,7 @@ decided once, when the record is made.
 | --- | --- | --- |
 | `read_mail` | `limit` 1-200 (default 50); `after` a seq (default: the cursor); `tags` keeps records carrying any of them | `{agent, cursor, last_seq, unread, returned, more, records[]}`, oldest first. Never moves the cursor. |
 | `ack` | `seq` | `{cursor, unread}`. Moves the cursor to `seq`. Refused unless `cursor <= seq <= last_seq`. |
-| `mailbox_info` | none | `{agent, signed_in_as, version, cursor, last_seq, unread, unread_by_tag, sources[], wake?}`. Each source lists its targets with last success, last error and next due time. `wake` is present only for an agent with a `wake` block (see Wake webhook); it never holds the URL or a secret. |
+| `mailbox_info` | none | `{agent, signed_in_as, version, commit, cursor, last_seq, unread, unread_by_tag, sources[], wake?}`. `commit` is the git commit the running core was built from (see Which build is running). Each source lists its targets with last success, last error and next due time. `wake` is present only for an agent with a `wake` block (see Wake webhook); it never holds the URL or a secret. |
 
 The server instructions tell the agent the discipline: read, act through the brokers,
 acknowledge only what was handled, and end quietly on an empty mailbox. Every tool call
@@ -587,6 +587,26 @@ It is deployed as `mailroom`, so the MCP URL of an agent is
 and deploy again. The door learns the agent list from the core and keeps it for at most 60
 seconds, so adding an agent never needs a door deploy.
 
+### Which build is running
+
+`mailbox_info` reports the core's `version` and `commit`. The commit is read from git when the
+Worker is built, so deploy from a checkout:
+
+- a full commit id: exactly that commit;
+- an id ending in `-dirty`: that commit plus changes to `crates/`, `Cargo.toml` or `Cargo.lock`
+  that were not committed. Do not leave such a build running: nobody can look up what it is;
+- `unknown`: not built in a git checkout.
+
+`wrangler.jsonc` is git-ignored and does not count, so two deploys of one commit can still differ
+in their configuration.
+
+**Before a deploy** from generated configuration (see Adding an agent), compare it with what is
+live. An agent that the manifest does not know is left out of the generated `services` and
+`MAILROOM`, and its mailbox stops: no poll, no wake, and `404` at its address. Its records stay in
+its Durable Object. Render the configuration without deploying, check that every agent and
+binding of the live version is in it, and only then deploy. The Worker's secrets are not part of
+the configuration and survive a deploy.
+
 **Going back to 0.1.0.** Use `npx wrangler@4 rollback` (in `door/` and in `crates/worker`):
 a Worker version carries its own settings. Redeploying 0.1.0 code against a config that
 has `signin` fails, because 0.1.0 rejects the unknown key.
@@ -691,7 +711,14 @@ sign-in against a fake `mailroom-core` service binding; nothing touches a real
 Discord or GitHub.
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, clippy, `cargo test`, the wasm
-build of `crates/worker`, and the door's typecheck and tests.
+build of `crates/worker`, the smoke test, the door's typecheck and tests, and the version check.
+
+**Versions.** The core and the door share one version. A pull request that changes what gets
+deployed (`crates/*/src`, `door/src`, the build script, the manifests and lock files) must raise
+it, and CI fails until it does: the minor number when behaviour changes, the patch number when it
+does not. `scripts/version.py set X.Y.Z` writes it to every file that states it. Pull requests
+that are open at the same time may raise it to the same number; the commit tells their builds
+apart.
 
 Layout: `crates/logic/src/` (`config.rs`, `record.rs`, `filter.rs`, `discord.rs`,
 `github.rs`, `feed.rs`, `time.rs`, `wake.rs`, and the MCP protocol), `crates/worker/` (the

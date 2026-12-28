@@ -63,6 +63,7 @@ impl Mailbox for FakeMailbox {
             agent: "nyx".into(),
             signed_in_as: "nyx@example".into(),
             version: VERSION,
+            commit: "0123abc",
             cursor: 3,
             last_seq: 4,
             unread: 1,

@@ -569,6 +569,7 @@ impl MailboxTools for View<'_> {
                 agent: self.agent.to_string(),
                 signed_in_as: self.user.to_string(),
                 version: VERSION,
+                commit: env!("MAILROOM_COMMIT"),
                 cursor: store::cursor(self.sql).map_err(failed)?,
                 last_seq: store::last_seq(self.sql).map_err(failed)?,
                 unread: store::unread(self.sql).map_err(failed)?,
