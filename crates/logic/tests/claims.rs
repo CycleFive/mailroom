@@ -216,13 +216,90 @@ fn a_review_label_on_a_pull_request_routes_review() {
 }
 
 #[test]
-fn a_review_label_on_a_plain_issue_does_not_count() {
+fn a_review_label_on_an_issue_routes_review() {
     let f = FakeFeed::strict();
     search_items(&f, &[item_json(R, 7, U, &["review:claude"], false)]);
+    events(&f, R, 7, &[labeled(510, "review:claude", "lothrop", L)]);
+    admin(&f, "lothrop");
+    comments_since(
+        &f,
+        R,
+        7,
+        L,
+        &format!("[{}]", comment(31, "someone", "context", "2026-11-20T09:30:00Z")),
+    );
     let p = run(&f, None);
-    assert!(p.records.is_empty());
+    assert_eq!(
+        ids(&p.records),
+        [
+            "gh:CycleFive/kharon:claim:510",
+            "gh:CycleFive/kharon:issue_comment:31"
+        ]
+    );
+    assert_eq!(p.records[0].title, "labeled review:claude");
+    assert_eq!(tags(&p.records[0]), ["routed:review"]);
+    // From here on it is a claim like any other: its activity is mailed.
+    assert_eq!(tags(&p.records[1]), ["claimed"]);
+    let c = &p.state.claims[KEY7];
+    assert!(c.trusted && !c.is_pr);
+    // An issue has no reviews to read.
+    assert!(
+        !f.calls().iter().any(|c| c.contains("/pulls/")),
+        "{:?}",
+        f.calls()
+    );
+}
+
+#[test]
+fn an_untrusted_review_label_on_an_issue_is_mailed_but_not_routed() {
+    let f = FakeFeed::strict();
+    search_items(&f, &[item_json(R, 7, U, &["review:claude"], false)]);
+    events(&f, R, 7, &[labeled(510, "review:claude", "stranger", L)]);
+    perm(&f, "stranger", "read", "read");
+    let p = run(&f, None);
+    assert_eq!(tags(the_claim_record(&p)), ["untrusted-label"]);
+    assert!(!p.state.claims[KEY7].trusted);
+}
+
+#[test]
+fn a_review_claim_on_an_issue_ends_with_its_label() {
+    // Taking the label off is how a reviewer gives the verdict.
+    let prev = || state_of(vec![(KEY7, claim(true, U, U, &[("review:claude", 510)]))]);
+    let f = FakeFeed::strict();
+    search_items(&f, &[]);
+    item_reply(&f, 7, "open", &["bug"]);
+    let p = run(&f, Some(prev()));
+    assert_eq!(the_claim_record(&p).title, "released: label removed");
     assert!(p.state.claims.is_empty());
-    assert_eq!(f.calls().len(), 1, "{:?}", f.calls());
+
+    // Still on it, so the search was behind: the claim stays.
+    let f = FakeFeed::strict();
+    search_items(&f, &[]);
+    item_reply(&f, 7, "open", &["review:claude"]);
+    let p = run(&f, Some(prev()));
+    assert!(p.records.is_empty());
+    assert_eq!(p.state, prev());
+}
+
+#[test]
+fn a_review_label_the_search_does_not_show_yet_counts_on_an_issue() {
+    let f = FakeFeed::strict();
+    search_items(&f, &[item_json(R, 7, U, &["assigned:claude"], false)]);
+    events(
+        &f,
+        R,
+        7,
+        &[
+            labeled(500, "assigned:claude", "lothrop", L),
+            labeled(510, "review:claude", "lothrop", "2026-11-20T09:10:00Z"),
+        ],
+    );
+    item_reply(&f, 7, "open", &["assigned:claude", "review:claude"]);
+    admin(&f, "lothrop");
+    comments_since(&f, R, 7, L, "[]");
+    let p = run(&f, None);
+    let routed: Vec<_> = p.records.iter().map(tags).collect();
+    assert_eq!(routed, [["routed:assigned"], ["routed:review"]]);
 }
 
 fn trust_of(permission: &str, role: &str) -> bool {

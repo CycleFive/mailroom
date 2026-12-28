@@ -5,8 +5,8 @@ have a go"), with the behaviour settled by Nyx's four answers, recorded below.
 
 ## Intent
 
-A person hands work to an agent by putting a label on it: `assigned:<tag>` on an issue or
-pull request, `review:<tag>` on a pull request, where `<tag>` belongs to one mailbox. The
+A person hands work to an agent by putting a label on it: `assigned:<tag>` or
+`review:<tag>`, on an issue or pull request, where `<tag>` belongs to one mailbox. The
 agent should learn about it in its mailbox wherever in the organisation the item lives,
 and then hear what happens on that item for as long as the label stays.
 
@@ -91,8 +91,8 @@ the source, named `github:<broker>:labels:<org>`, on the source's `every_secs`.
 
 ### Which items count
 
-An open item counts when it carries `assigned:<tag>` (issue or pull request), or carries
-`review:<tag>` and is a pull request, and the item's own events agree: the label's newest
+An open item (issue or pull request) counts when it carries `assigned:<tag>` or
+`review:<tag>`, and the item's own events agree: the label's newest
 `labeled` event is not followed by an `unlabeled` event for the same name, and the label
 is on the item. The search can be behind; the events are not. When the events say a label
 is on and the search's list for that item does not show it, the item itself is read and
@@ -198,7 +198,9 @@ broker; a new mailroom against an old broker would only fail the labels target.
 
 ## My calls
 
-- `assigned:<tag>` counts on issues and pull requests; `review:<tag>` only on pull requests.
+- Both labels count on issues and pull requests (changed 2026-12-28, mailroom#24). `review:<tag>`
+  used to count only on pull requests, but the team also asks for a verdict on an issue that
+  way (a design to settle), and the label did nothing there, without a word.
 - Items already labelled at rollout get their mail on the first poll.
 - A bot is a trusted labeler only when the source lists it; the list covers both labels, not `review:` alone.
 - The claim record has its own id (`claim:`), not the per-repo poll's `event:` id, so in a
