@@ -28,7 +28,7 @@ anyone. This is that design at Cloudflare size, for several agents.
 
 ## Non-goals (v1)
 
-- No event bus, stall detection or needs-owner mirroring (optional in Muse's too).
+- No event bus, stall detection or needs-owner mirroring in v1. Stall detection stays with the local stall broker on Muse's host, which keeps running after the cutover until a mailroom replacement is live (#23).
 - No Discord gateway listener. REST delta polling only.
 - No GitHub webhooks. Polling only, as in Muse's model.
 - No automatic thread discovery. A thread is watched by listing its ID.
