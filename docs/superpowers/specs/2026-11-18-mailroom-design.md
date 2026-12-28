@@ -311,6 +311,14 @@ watermark, keeping `assigned`, `labeled`, `review_requested`, `closed`, `merged`
 and `reopened` as `kind: "event"` records. Without it, a review label or an
 assignment added *after* a PR was opened would never produce a record.
 
+Heads (added 2026-12-28, mailroom#33): `/pulls` carries each pull request's head commit, and
+the state keeps the last one seen of every open pull request, claimed or not, so that a claim
+made later has something to compare with. When the head of a claimed pull request or of the
+agent's own moves, `gh:<owner>/<repo>:head:<n>:<new commit>:<push id>` is appended as
+`kind: "event"`, tagged `routed:head`. `GET /repos/{r}/activity?ref=...` names the pusher and
+is read only then; its failure costs the name, not the record. The tag is its own, not
+`routed:review`, so that whether a push rings the wake is the operator's choice.
+
 Overflow: each list is read 50 items per poll. If a list comes back full and every
 item is above its watermark, one `kind: "gap"` record is appended for that repo and
 list (`id` `gh:gap:<owner>/<repo>:<list>:<epoch>`, not on first contact). Reviews of a

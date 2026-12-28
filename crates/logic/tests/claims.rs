@@ -90,6 +90,11 @@ fn plain_event(id: u64, kind: &str, actor: &str, created: &str) -> String {
 }
 
 fn events(f: &FakeFeed, repo: &str, n: u64, evs: &[String]) {
+    // Asked for only when the item is a pull request; its head never moves in these tests.
+    f.on(
+        &format!("/repos/{repo}/pulls/{n}"),
+        r#"{"head":{"ref":"x","sha":"a1"}}"#,
+    );
     f.on(
         &format!("/repos/{repo}/issues/{n}/events?per_page=100&page=1"),
         &format!("[{}]", evs.join(",")),
@@ -133,6 +138,7 @@ fn claim(trusted: bool, since: &str, updated: &str, labels: &[(&str, u64)]) -> C
             .collect(),
         trusted,
         reopened_event: 0,
+        head: None,
     }
 }
 

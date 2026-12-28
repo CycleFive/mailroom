@@ -103,13 +103,15 @@ acting on one.
 
 Kinds: Discord has `message`, `reaction` and `gap` (messages may have been skipped; see
 below). GitHub has `issue`, `pr`, `issue_comment`, `review_comment`, `review` and `event`
-(`assigned`, `labeled`, `review_requested`, `closed`, `merged`, `reopened`).
+(`assigned`, `labeled`, `review_requested`, `closed`, `merged`, `reopened`, and
+`head moved to <commit>`).
 
 Tags the poller adds itself:
 
 | Tag | Meaning |
 | --- | --- |
 | `routed:mention` | Discord: the message mentions the agent's bot. GitHub: the text contains `@<app slug>` and its author is trusted (see Who may address the agent). |
+| `routed:head` | GitHub: the head commit of a PR moved, and the PR is the agent's own or handed to it by label. What was said of the old commit does not cover the new one (see New commits on a pull request). |
 | `routed:reply` | Discord: the message replies to one of the bot's messages. |
 | `routed:assigned` | GitHub: the agent is an assignee, or a trusted labeler put `assigned:<tag>` on the item (see Work handed over by label). |
 | `routed:review` | GitHub: the PR carries `review_label` or the agent is a requested reviewer, or a trusted labeler put `review:<tag>` on the issue or PR (see Work handed over by label). |
@@ -405,6 +407,16 @@ trusted claim stops being trusted (its trusted label was removed while an untrus
 stays, or it was removed and put back by an untrusted person), the agent gets a closing
 note, `released: label removed`, and the claim is kept as untrusted: not followed, no
 more activity.
+
+**New commits on a pull request.** A verdict counts for one commit, so a claimed pull request
+whose head moves gets a record: kind `event`, title `head moved to <commit>`, the old and the new
+commit in the body, the pusher as actor, tags `routed:head` and `claimed`. The agent's own pull
+requests in `repos` get it too, claimed or not, with `mine`. Several pushes between two polls
+make one record. The agent's own pushes are not mailed (`skip_self`). GitHub's pull request does
+not say who pushed, so the poll reads the branch's activity; when that does not tell (a fork's
+branch, or no access) the record is mailed with no actor, also when it was the agent. The head at
+which a pull request is first seen, or handed over, is where it starts. No wake rings for
+`routed:head` unless it is listed in `wake.tags`.
 
 **What the agent receives.**
 
