@@ -214,6 +214,12 @@ struct Counting<'a, F> {
     used: Cell<usize>,
 }
 
+impl<F> Counting<'_, F> {
+    fn over_budget(&self) -> bool {
+        self.used.get() >= MAX_REQUESTS
+    }
+}
+
 impl<F: FeedClient> FeedClient for Counting<'_, F> {
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String, FeedError> {
         self.used.set(self.used.get() + 1);
@@ -360,6 +366,24 @@ struct Counted<'a> {
     labels: Vec<(&'a str, &'a str)>,
 }
 
+/// What one poll has done so far.
+struct Round {
+    state: ClaimsState,
+    records: Vec<NewRecord>,
+    /// Items read or looked up, and items that could not be.
+    successes: usize,
+    failures: usize,
+    /// The refusal that ended the poll early.
+    stopped: Option<FeedError>,
+}
+
+impl Round {
+    /// Whether no further item is to be started.
+    fn over(&self) -> bool {
+        self.stopped.is_some() || self.failures >= MAX_FAILURES
+    }
+}
+
 /// One poll of a source's labels target. `opts.labels` must be set (else a `PollError`).
 pub async fn poll_claims(
     feed: &impl FeedClient,
@@ -392,13 +416,17 @@ pub async fn poll_claims(
         used: Cell::new(0),
     };
     let feed = &feed;
-    let over_budget = || feed.used.get() >= MAX_REQUESTS;
 
     let prev = prev.unwrap_or_default();
-    let mut state = prev.clone();
-    let mut records: Vec<NewRecord> = Vec::new();
+    let mut round = Round {
+        state: prev.clone(),
+        records: Vec::new(),
+        successes: 0,
+        failures: 0,
+        stopped: None,
+    };
     if found.total_count > found.items.len() as u64 {
-        records.push(NewRecord {
+        round.records.push(NewRecord {
             src: Src::Github,
             kind: Kind::Gap,
             id: format!("gh:gap:labels:{org}:{now_epoch}"),
@@ -449,16 +477,16 @@ pub async fn poll_claims(
 
     let mut to_read: Vec<&Counted> = counted
         .iter()
-        .filter(|c| match state.claims.get(&c.key) {
+        .filter(|c| match round.state.claims.get(&c.key) {
             Some(k) => k.updated_at != c.item.updated_at,
-            None => state.skipped.get(&c.key) != Some(&c.item.updated_at),
+            None => round.state.skipped.get(&c.key) != Some(&c.item.updated_at),
         })
         .collect();
     let changed: BTreeSet<&str> = to_read.iter().map(|c| c.key.as_str()).collect();
-    to_read.retain(|c| !state.waits(&c.key, now_epoch));
+    to_read.retain(|c| !round.state.waits(&c.key, now_epoch));
     // The items that failed last time come last, so they cannot crowd out the others.
     to_read.sort_by(|a, b| {
-        let failing = |c: &Counted| state.failing.contains_key(&c.key);
+        let failing = |c: &Counted| round.state.failing.contains_key(&c.key);
         failing(a)
             .cmp(&failing(b))
             .then_with(|| by_age((&a.item.updated_at, &a.key), (&b.item.updated_at, &b.key)))
@@ -470,119 +498,52 @@ pub async fn poll_claims(
         me,
         opts,
         routing,
-        assigned: &assigned,
-        review: &review,
         now_epoch,
         trust: BTreeMap::new(),
     };
-    let (mut successes, mut failures) = (0, 0);
-    let mut stopped: Option<FeedError> = None;
     for c in to_read {
         // What was not reached waits for the next poll, its stored state untouched.
-        if over_budget() || failures >= MAX_FAILURES {
+        if feed.over_budget() || round.over() {
             break;
         }
         let mut news = Vec::new();
-        match reader.read(c, state.claims.get(&c.key), &mut news).await {
+        match reader.read(c, round.state.claims.get(&c.key), &mut news).await {
             Ok(Some(claim)) => {
-                state.claims.insert(c.key.clone(), claim);
-                state.skipped.remove(&c.key);
+                round.state.claims.insert(c.key.clone(), claim);
+                round.state.skipped.remove(&c.key);
             }
             Ok(None) => {
-                if !state.claims.contains_key(&c.key) {
-                    state.skipped.insert(c.key.clone(), c.item.updated_at.clone());
+                if !round.state.claims.contains_key(&c.key) {
+                    round
+                        .state
+                        .skipped
+                        .insert(c.key.clone(), c.item.updated_at.clone());
                 }
             }
             Err(e) if e.is_blanket() => {
-                stopped = Some(e);
+                round.stopped = Some(e);
                 break;
             }
             // Nothing of what was read is used: the item is as it was before, and read again.
             Err(e) => {
-                failures += 1;
-                records.extend(state.note_failure(&c.key, &c.item.html_url, &e, now_epoch));
+                round.failures += 1;
+                let failed = round.state.note_failure(&c.key, &c.item.html_url, &e, now_epoch);
+                round.records.extend(failed);
                 continue;
             }
         }
-        successes += 1;
-        state.failing.remove(&c.key);
-        records.append(&mut news);
+        round.successes += 1;
+        round.state.failing.remove(&c.key);
+        round.records.append(&mut news);
     }
-    if !found.incomplete_results {
-        let listed: BTreeSet<String> = found
-            .items
-            .iter()
-            .filter_map(|i| {
-                let (_, repo) = i.repository_url.split_once("/repos/")?;
-                Some(format!("{repo}#{}", i.number))
-            })
-            .collect();
-        state.skipped.retain(|k, _| listed.contains(k));
-    }
-
-    // Claims the search no longer returns: closed, unlabelled, moved or gone, or the search lagged.
-    if !found.incomplete_results && stopped.is_none() {
-        let mut vanished: Vec<(&String, &Claim)> = prev
-            .claims
-            .iter()
-            .filter(|(k, _)| !counted_keys.contains(k.as_str()) && !state.waits(k, now_epoch))
-            .collect();
-        vanished.sort_by(|a, b| {
-            let failing = |k: &String| state.failing.contains_key(k);
-            failing(a.0)
-                .cmp(&failing(b.0))
-                .then_with(|| by_age((&a.1.updated_at, a.0), (&b.1.updated_at, b.0)))
-        });
-        vanished.truncate(MAX_LOOKUPS);
-        for (key, claim) in vanished {
-            if over_budget() || failures >= MAX_FAILURES {
-                break;
-            }
-            let Some((repo, number)) = key.rsplit_once('#') else {
-                continue;
-            };
-            let why = match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{number}"), &[]).await {
-                Ok(l) => {
-                    let has = |name: &str| l.labels.iter().any(|x| x.name.eq_ignore_ascii_case(name));
-                    let counts = has(&assigned) || (l.pull_request.is_some() && has(&review));
-                    // A transferred or renamed item answers under its new repository.
-                    let here = l
-                        .repository_url
-                        .split_once("/repos/")
-                        .is_none_or(|(_, r)| r.eq_ignore_ascii_case(repo));
-                    if !here {
-                        "gone"
-                    } else if l.state != "open" {
-                        "closed"
-                    } else if !counts {
-                        "label removed"
-                    } else {
-                        successes += 1;
-                        state.failing.remove(key);
-                        continue;
-                    }
-                }
-                Err(e) if bad_status(&e, &[404, 410]) => "gone",
-                Err(e) if e.is_blanket() => {
-                    stopped = Some(e);
-                    break;
-                }
-                Err(e) => {
-                    failures += 1;
-                    let failed = state.note_failure(key, &claim.url, &e, now_epoch);
-                    // An untrusted claim is not followed, so there is no news to miss.
-                    records.extend(failed.filter(|_| claim.trusted));
-                    continue;
-                }
-            };
-            successes += 1;
-            state.claims.remove(key);
-            state.failing.remove(key);
-            if claim.trusted {
-                records.push(closing_note(repo, number, key, claim, why, now_epoch));
-            }
-        }
-    }
+    settle_unlisted(&mut round, feed, routing, &found, &counted_keys, &prev, now_epoch).await;
+    let Round {
+        mut state,
+        mut records,
+        successes,
+        failures,
+        stopped,
+    } = round;
 
     // A failure is remembered while the item still waits to be read or looked up.
     let ClaimsState { claims, failing, .. } = &mut state;
@@ -610,8 +571,6 @@ struct Reader<'a, F> {
     me: &'a Identity,
     opts: &'a GithubSource,
     routing: &'a LabelRouting,
-    assigned: &'a str,
-    review: &'a str,
     now_epoch: i64,
     /// (repository, login) -> whether that login may hand work out there.
     trust: BTreeMap<(String, String), bool>,
@@ -629,7 +588,7 @@ impl<F: FeedClient> Reader<'_, F> {
     ) -> Result<Option<Claim>, FeedError> {
         let (repo, item, n, now_epoch) = (c.repo, c.item, c.item.number, self.now_epoch);
         let (feed, me, opts, routing) = (self.feed, self.me, self.opts, self.routing);
-        let (assigned, review) = (self.assigned, self.review);
+        let (assigned, review) = (routing.assigned(), routing.review());
         let (evs, cut) = paged::<Event>(feed, &format!("/repos/{repo}/issues/{n}/events"), &[]).await?;
         if cut {
             // The list is oldest first: the newest events are missing, so nothing is decided.
@@ -666,9 +625,9 @@ impl<F: FeedClient> Reader<'_, F> {
         };
         // The labels the events say are on: the newest `labeled` event, not cancelled.
         let mut by_events: Vec<(&str, &Event)> = Vec::new();
-        let mut names = vec![assigned];
+        let mut names = vec![assigned.as_str()];
         if item.pull_request.is_some() {
-            names.push(review);
+            names.push(review.as_str());
         }
         for cfg in names {
             let Some(on) = evs
@@ -818,7 +777,7 @@ impl<F: FeedClient> Reader<'_, F> {
                 claim.since.clone()
             };
             for e in evs.iter().filter(|e| at_or_after(&e.created_at, &since)) {
-                let own_label = named(e, "labeled", assigned) || named(e, "labeled", review);
+                let own_label = named(e, "labeled", &assigned) || named(e, "labeled", &review);
                 if own_label
                     || reopens_used.contains(&e.id)
                     || e.id == behind_reopen
@@ -894,5 +853,96 @@ impl<F: FeedClient> Reader<'_, F> {
         claim.updated_at = item.updated_at.clone();
         claim.since = item.updated_at.clone();
         Ok(Some(claim))
+    }
+}
+
+/// Looks after what the search does not list: forgets the items that were skipped, and looks up
+/// the claims.
+async fn settle_unlisted<F: FeedClient>(
+    round: &mut Round,
+    feed: &Counting<'_, F>,
+    routing: &LabelRouting,
+    found: &Search,
+    counted_keys: &BTreeSet<&str>,
+    prev: &ClaimsState,
+    now_epoch: i64,
+) {
+    let (assigned, review) = (routing.assigned(), routing.review());
+    if !found.incomplete_results {
+        let listed: BTreeSet<String> = found
+            .items
+            .iter()
+            .filter_map(|i| {
+                let (_, repo) = i.repository_url.split_once("/repos/")?;
+                Some(format!("{repo}#{}", i.number))
+            })
+            .collect();
+        round.state.skipped.retain(|k, _| listed.contains(k));
+    }
+
+    // Claims the search no longer returns: closed, unlabelled, moved or gone, or the search lagged.
+    if !found.incomplete_results && round.stopped.is_none() {
+        let mut vanished: Vec<(&String, &Claim)> = prev
+            .claims
+            .iter()
+            .filter(|(k, _)| !counted_keys.contains(k.as_str()) && !round.state.waits(k, now_epoch))
+            .collect();
+        vanished.sort_by(|a, b| {
+            let failing = |k: &String| round.state.failing.contains_key(k);
+            failing(a.0)
+                .cmp(&failing(b.0))
+                .then_with(|| by_age((&a.1.updated_at, a.0), (&b.1.updated_at, b.0)))
+        });
+        vanished.truncate(MAX_LOOKUPS);
+        for (key, claim) in vanished {
+            if feed.over_budget() || round.over() {
+                break;
+            }
+            let Some((repo, number)) = key.rsplit_once('#') else {
+                continue;
+            };
+            let why = match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{number}"), &[]).await {
+                Ok(l) => {
+                    let has = |name: &str| l.labels.iter().any(|x| x.name.eq_ignore_ascii_case(name));
+                    let counts = has(&assigned) || (l.pull_request.is_some() && has(&review));
+                    // A transferred or renamed item answers under its new repository.
+                    let here = l
+                        .repository_url
+                        .split_once("/repos/")
+                        .is_none_or(|(_, r)| r.eq_ignore_ascii_case(repo));
+                    if !here {
+                        "gone"
+                    } else if l.state != "open" {
+                        "closed"
+                    } else if !counts {
+                        "label removed"
+                    } else {
+                        round.successes += 1;
+                        round.state.failing.remove(key);
+                        continue;
+                    }
+                }
+                Err(e) if bad_status(&e, &[404, 410]) => "gone",
+                Err(e) if e.is_blanket() => {
+                    round.stopped = Some(e);
+                    break;
+                }
+                Err(e) => {
+                    round.failures += 1;
+                    let failed = round.state.note_failure(key, &claim.url, &e, now_epoch);
+                    // An untrusted claim is not followed, so there is no news to miss.
+                    round.records.extend(failed.filter(|_| claim.trusted));
+                    continue;
+                }
+            };
+            round.successes += 1;
+            round.state.claims.remove(key);
+            round.state.failing.remove(key);
+            if claim.trusted {
+                round
+                    .records
+                    .push(closing_note(repo, number, key, claim, why, now_epoch));
+            }
+        }
     }
 }
