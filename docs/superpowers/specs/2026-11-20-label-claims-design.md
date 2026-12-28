@@ -112,7 +112,7 @@ list is consulted when a label event is handled: editing it changes nothing for 
 already handled. Anything else is untrusted:
 a missing user (404), and any unlisted login that is not plain letters, digits and
 hyphens, which covers every other app and bot, without a lookup. Any
-other failure of the lookup fails the poll, which is retried; it never decides trust.
+other failure of the lookup fails the item, which is retried; it never decides trust.
 
 Trust is kept per label and follows that label's newest `labeled` event. A claim is
 trusted exactly when one of the labels counting on it now was last applied by a trusted
@@ -169,6 +169,7 @@ sources.
 | claim, untrusted | `event` | same | same | `untrusted-label` |
 | claim, after a reopen | `event` | `gh:<repo>:claim:<event id>:<reopened event id>` | same | as the label's claim record |
 | activity on a trusted claim | as the per-repo poll | as the per-repo poll | as the per-repo poll | `claimed`, plus `routed:mention` and `mine` as today |
+| failed item | `event` | `gh:<repo>:failed:<n>:<time of the first failure>` | `failed: could not be read 3 polls in a row` | `failed` |
 | closing note | `event` | `gh:<repo>:release:<n>:<latest claim event id>` | `released: closed`, `released: label removed` or `released: gone` | `released` |
 
 The claim record and the closing note carry the item's title as body and its URL, the
@@ -205,7 +206,13 @@ broker; a new mailroom against an old broker would only fail the labels target.
   watched repository the plain `labeled` event may also appear as context. A shared id
   would let whichever poll ran first decide whether the record carries the `routed:` tag.
 - An untrusted claim is not followed and gets no closing note.
-- A request failure on one item fails the whole labels poll; it is not skipped. `mailbox_info` shows the error.
+- A request failure on one item fails that item alone (changed 2026-12-28, mailroom#30; it
+  used to fail the whole labels poll). The item keeps its stored state and is read again
+  next time, after the others. `mailbox_info` names it. After three polls in a row it is
+  reported once with a `failed` record and tried after 10, 20 and 40 minutes, then hourly:
+  never given up, because an outage looks the same as a broken item. Three failures end
+  a poll's reading. A rate limit or refused credentials stop the poll and count against no
+  item.
 - When one of two labels is removed and the other stays, nothing is mailed.
 - At most 20 changed items are read per poll and one search page of 100.
 - The door's version moves to 0.3.0 with the core, with no change in behaviour.

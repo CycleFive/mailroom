@@ -251,7 +251,7 @@ flag makes an overlapping tick return at once.
 Each target is polled by a pure function in `crates/logic`:
 
 ```
-poll(feed, source_config, identity, previous_state) -> Result<(Vec<Record>, new_state), PollError>
+poll(feed, source_config, identity, previous_state) -> Result<(Vec<Record>, new_state, problem?), PollError>
 ```
 
 On `Ok` the worker appends the records and stores the new state in one synchronous
@@ -259,7 +259,15 @@ run of SQL statements with no `await` between them, which a Durable Object commi
 together (`worker` 0.9 has no synchronous transaction call). The unique record `id`
 is the second guard: if state were ever lost after an append, the re-derived
 records would be ignored. On `Err` nothing is written except the target's status
-(time and error text). Targets fail independently.
+(time and error text). Targets fail independently. A `problem` on `Ok` is the part of the
+target that could not be read (only the labels target reports one): records and state are
+stored, and the text becomes the target's error.
+
+Every read from a broker has a deadline of 20 s, from the request to the last byte
+(`feed::within`, with the Worker's timer). A tick ends before the next one may start, so
+without a deadline one hung read would stop an agent's polling and its wake check, and
+record nothing. 20 s leaves room for GitHub's own limit of 10 s per request and for a
+broker that must first fetch a token.
 
 The agent's identity on a broker (`GET /identity`) is cached in the Durable Object
 for an hour. If it cannot be read, every target of that source fails closed for

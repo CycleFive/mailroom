@@ -240,6 +240,7 @@ pub async fn poll_channel(
                 watermark,
                 reactions,
             },
+            problem: None,
         });
     };
 
@@ -436,5 +437,6 @@ pub async fn poll_channel(
             watermark: prev.watermark.max(seen_max),
             reactions,
         },
+        problem: None,
     })
 }

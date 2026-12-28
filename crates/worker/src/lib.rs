@@ -62,6 +62,14 @@ pub(crate) fn force_due(env: &Env) -> bool {
         .is_ok_and(|v| v.to_string() == "true")
 }
 
+/// The deadline of each read from a broker. The var is a test-only override.
+pub(crate) fn read_timeout_secs(env: &Env) -> u64 {
+    env.var("MAILROOM_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.to_string().parse().ok())
+        .unwrap_or(service_feed::READ_TIMEOUT_SECS)
+}
+
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let config = match load_config(&env) {
@@ -80,7 +88,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_default();
             match signin_broker(&env, &config, &agent) {
-                Ok((binding, fetcher)) => relay(&binding, fetcher, "https://feed/signin/client", None).await,
+                Ok((binding, fetcher)) => {
+                    relay(&env, &binding, fetcher, "https://feed/signin/client", None).await
+                }
                 Err(response) => response,
             }
         }
@@ -97,7 +107,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             })
             .map_err(|e| Error::RustError(e.to_string()))?;
             match signin_broker(&env, &config, &body.agent) {
-                Ok((binding, fetcher)) => relay(&binding, fetcher, "https://feed/signin", Some(out)).await,
+                Ok((binding, fetcher)) => {
+                    relay(&env, &binding, fetcher, "https://feed/signin", Some(out)).await
+                }
                 Err(response) => response,
             }
         }
@@ -136,25 +148,26 @@ fn signin_broker(
 
 /// Sends the sign-in call to the broker (a POST when `body` is given) and relays a 200 body verbatim.
 /// Anything else becomes a 502 carrying the broker's own error text.
-async fn relay(binding: &str, fetcher: Fetcher, url: &str, body: Option<String>) -> Result<Response> {
-    let init = body.map(|json| {
+async fn relay(
+    env: &Env,
+    binding: &str,
+    fetcher: Fetcher,
+    url: &str,
+    body: Option<String>,
+) -> Result<Response> {
+    let mut init = RequestInit::new();
+    if let Some(json) = body {
         let headers = Headers::new();
-        let _ = headers.set("content-type", "application/json");
-        let mut init = RequestInit::new();
+        headers.set("content-type", "application/json")?;
         init.with_method(Method::Post)
             .with_headers(headers)
             .with_body(Some(JsValue::from_str(&json)));
-        init
-    });
-    let mut answer = match fetcher.fetch(url, init).await {
-        Ok(answer) => answer,
-        Err(e) => return bad_gateway(&format!("{binding} could not be reached: {e}")),
-    };
-    let status = answer.status_code();
-    let text = match answer.text().await {
-        Ok(text) => text,
-        Err(e) => return bad_gateway(&format!("{binding} could not be read: {e}")),
-    };
+    }
+    let (status, text) =
+        match service_feed::exchange(&fetcher, url, (&init).into(), read_timeout_secs(env)).await {
+            Ok(answer) => answer,
+            Err(e) => return bad_gateway(&format!("{binding} could not be reached: {e}")),
+        };
     if status != 200 {
         let message =
             service_feed::error_message(&text).unwrap_or_else(|| format!("{binding} answered {status}"));

@@ -1,11 +1,22 @@
 //! `FeedClient` over a service binding to a broker's `Feed` entrypoint.
 
-use mailroom_logic::feed::{FeedClient, FeedError, Identity};
+use std::time::Duration;
+
+use mailroom_logic::feed::{within, FeedClient, FeedError, Identity};
 use mailroom_logic::record::truncate;
 use serde::Deserialize;
-use worker::Fetcher;
+use worker::web_sys;
+use worker::{AbortController, Delay, Fetcher, Request};
 
-pub struct ServiceFeed(pub Fetcher);
+/// GitHub ends any request of its own after 10 s, and a broker may first have to fetch a
+/// token or repeat a refused request.
+pub(crate) const READ_TIMEOUT_SECS: u64 = 20;
+
+pub struct ServiceFeed {
+    pub fetcher: Fetcher,
+    /// The deadline of each read, from sending the request to the last byte of the answer.
+    pub timeout_secs: u64,
+}
 
 #[derive(Deserialize)]
 struct ErrorBody {
@@ -30,18 +41,38 @@ fn encode(text: &str) -> String {
     out
 }
 
+/// Sends one request to a broker and reads the whole answer (status and body) within
+/// `timeout_secs`. A request that runs out of time is aborted, so it is not left open.
+pub(crate) async fn exchange(
+    fetcher: &Fetcher,
+    url: &str,
+    init: web_sys::RequestInit,
+    timeout_secs: u64,
+) -> Result<(u16, String), FeedError> {
+    let transport = |e: worker::Error| FeedError::Transport(e.to_string());
+    let abort = AbortController::default();
+    init.set_signal(Some(&abort.signal()));
+    let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(|e| transport(e.into()))?;
+    let answer = async {
+        let mut response = fetcher
+            .fetch_request(Request::from(request))
+            .await
+            .map_err(transport)?;
+        let body = response.text().await.map_err(transport)?;
+        Ok((response.status_code(), body))
+    };
+    let deadline = Delay::from(Duration::from_secs(timeout_secs));
+    let result = within(answer, deadline, timeout_secs).await;
+    if matches!(result, Err(FeedError::Timeout(_))) {
+        abort.abort();
+    }
+    result
+}
+
 impl ServiceFeed {
     async fn read(&self, url: &str) -> Result<String, FeedError> {
-        let mut response = self
-            .0
-            .fetch(url, None)
-            .await
-            .map_err(|e| FeedError::Transport(e.to_string()))?;
-        let status = response.status_code();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| FeedError::Transport(e.to_string()))?;
+        let (status, body) =
+            exchange(&self.fetcher, url, web_sys::RequestInit::new(), self.timeout_secs).await?;
         if status >= 400 {
             let message = error_message(&body).unwrap_or_else(|| truncate(&body, 200, ""));
             return Err(FeedError::Status { status, message });

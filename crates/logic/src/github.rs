@@ -525,6 +525,7 @@ pub async fn poll_repo(
                 last_event_id: seen_event,
                 last_check_at,
             },
+            problem: None,
         });
     };
 
@@ -682,5 +683,6 @@ pub async fn poll_repo(
             last_event_id: prev.last_event_id.max(seen_event),
             last_check_at,
         },
+        problem: None,
     })
 }

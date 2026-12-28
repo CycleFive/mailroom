@@ -17,7 +17,7 @@ use worker::*;
 
 use crate::service_feed::ServiceFeed;
 use crate::store;
-use crate::{agent_name, error_response, force_due, load_config};
+use crate::{agent_name, error_response, force_due, load_config, read_timeout_secs};
 
 const IDENTITY_TTL_SECS: i64 = 3600;
 const USER_HEADER: &str = "x-mailroom-user";
@@ -185,10 +185,11 @@ impl Drop for TickGuard<'_> {
     }
 }
 
-/// What a successful poll did: records seen, records kept.
+/// What a successful poll did: records seen, records kept, and what it could not read.
 struct Committed {
     records: usize,
     kept: usize,
+    problem: Option<String>,
 }
 
 /// Filters, appends and records the new state and status. Deliberately synchronous, so
@@ -205,19 +206,27 @@ fn commit<S: Serialize>(
     let stamp = iso(now);
     store::append(sql, &kept, &stamp)?;
     store::put_json(sql, &state_key(target), &poll.state)?;
+    let last_ok = match &poll.problem {
+        Some(p) if p.stopped => {
+            store::get_json::<TargetStatus>(sql, &status_key(target))?.and_then(|s| s.last_ok)
+        }
+        _ => Some(stamp.clone()),
+    };
+    let problem = poll.problem.map(|p| p.message);
     store::put_json(
         sql,
         &status_key(target),
         &TargetStatus {
             last_attempt: now,
-            last_ok: Some(stamp),
-            last_error: None,
-            last_error_at: None,
+            last_ok,
+            last_error_at: problem.is_some().then_some(stamp),
+            last_error: problem.clone(),
         },
     )?;
     Ok(Committed {
         records,
         kept: kept.len(),
+        problem,
     })
 }
 
@@ -317,7 +326,10 @@ impl Mailbox {
 
             let broker = source.broker();
             let feed = match self.env.service(broker) {
-                Ok(fetcher) => ServiceFeed(fetcher),
+                Ok(fetcher) => ServiceFeed {
+                    fetcher,
+                    timeout_secs: read_timeout_secs(&self.env),
+                },
                 Err(e) => {
                     self.fail_all(sql, agent, &due, now, &format!("service binding {broker}: {e}"))?;
                     continue;
@@ -348,7 +360,7 @@ impl Mailbox {
                         records: done.records,
                         kept: done.kept,
                         ms,
-                        error: None,
+                        error: done.problem.as_deref(),
                     }),
                     Err(message) => {
                         record_error(sql, key, now, &message)?;

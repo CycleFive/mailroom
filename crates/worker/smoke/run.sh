@@ -84,7 +84,7 @@ tick() { curl -fsS --max-time 60 "$base/__scheduled?cron=*+*+*+*+*" >/dev/null |
 
 # 1. agents
 agents="$(curl -sS --max-time 20 "$base/agents" | jq -c '.agents' 2>&1)" || agents="(request failed)"
-[ "$agents" = '["alpha","beta","delta","epsilon","gamma"]' ] || fail "GET /agents gave $agents"
+[ "$agents" = '["alpha","beta","delta","epsilon","gamma","zeta"]' ] || fail "GET /agents gave $agents"
 
 # 2. first contact records nothing
 tick
@@ -106,6 +106,25 @@ bad="$(jq -c '.sources[0].targets[] | select(.target=="discord:FEED:30000")' <<<
 [ "$(jq '.last_error != null and .last_ok == null' <<<"$bad")" = true ] || fail "target 30000 status: $bad"
 good="$(jq -c '.sources[0].targets[] | select(.target=="discord:FEED:10000")' <<<"$info")"
 [ "$(jq '.last_ok != null' <<<"$good")" = true ] || fail "target 10000 status: $good"
+
+# Reads that hang end at their deadline (2 s here), are recorded as that target's error, and
+# hold up neither the next target nor the next tick. This was the second tick.
+info="$(call zeta mailbox_info '{}' | payload)"
+target() { jq -c --arg t "$1" '.sources[].targets[] | select(.target==$t)' <<<"$info"; }
+for id in 60000 70000; do
+  t="$(target "discord:FEED:$id")"
+  [ "$(jq -r '.last_error' <<<"$t")" = "timed out: no complete answer within 2 s" ] || fail "target $id error: $t"
+  [ "$(jq '.last_ok == null and .last_error_at != null' <<<"$t")" = true ] || fail "target $id status: $t"
+done
+t="$(target "discord:FEED:20000")"
+[ "$(jq '.last_ok != null and .last_error == null' <<<"$t")" = true ] || fail "the target after the hung ones: $t"
+
+# One item of the labels target cannot be read: the other one is mailed, and the target says so.
+t="$(target "github:FEED:labels:smoke")"
+[ "$(jq '.last_ok != null' <<<"$t")" = true ] || fail "labels target status: $t"
+[[ "$(jq -r '.last_error' <<<"$t")" == "items not read: smoke/repo#1 failing, 2 in a row since "* ]] || fail "labels target error: $t"
+r="$(call zeta read_mail '{}' | payload | jq -c '[.records[] | {ref, tags}]')"
+[ "$r" = '[{"ref":"smoke/repo#2","tags":["routed:assigned"]}]' ] || fail "zeta mail: $r"
 
 # 5. ack
 r="$(call alpha ack '{"seq":2}' | payload)"

@@ -407,10 +407,15 @@ fn a_missing_labeler_is_untrusted() {
 }
 
 #[test]
-fn a_failed_permission_lookup_fails_the_poll() {
+fn a_failed_permission_lookup_decides_nothing() {
     let f = new_issue_feed("lothrop");
     f.fail(&format!("/repos/{R}/collaborators/lothrop/permission"), 500);
-    assert!(run_with(&f, &opts(&[], true), None).is_err());
+    let p = run(&f, None);
+    assert!(p.records.is_empty() && p.state.claims.is_empty() && p.state.skipped.is_empty());
+    assert_eq!(p.state.failing[KEY7].polls, 1);
+    admin(&f, "lothrop");
+    let p = run(&f, Some(p.state));
+    assert_eq!(tags(the_claim_record(&p)), ["routed:assigned"]);
 }
 
 #[test]
@@ -705,11 +710,13 @@ fn a_vanished_item_is_released_as_gone() {
 }
 
 #[test]
-fn a_failed_item_lookup_fails_the_poll() {
+fn a_failed_item_lookup_releases_nothing() {
     let f = FakeFeed::strict();
     f.fail(&format!("/repos/{R}/issues/7"), 500);
-    search_items(&f, &[]);
-    assert!(run_with(&f, &opts(&[], true), Some(stored(true))).is_err());
+    let p = released(&f);
+    assert!(p.records.is_empty());
+    assert_eq!(p.state.claims, stored(true).claims);
+    assert_eq!(p.state.failing[KEY7].polls, 1);
 }
 
 #[test]
