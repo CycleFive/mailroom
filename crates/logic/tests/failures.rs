@@ -8,6 +8,7 @@ use std::future::{pending, ready};
 use mailroom_logic::claims::{poll_claims, ClaimsState};
 use mailroom_logic::config::GithubSource;
 use mailroom_logic::feed::{within, FeedError, Identity, Poll};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::record::NewRecord;
 use mailroom_logic::time::epoch;
 use pollster::block_on;
@@ -33,7 +34,8 @@ fn poll_at(f: &FakeFeed, prev: Option<ClaimsState>, at: i64) -> Poll<ClaimsState
     };
     let opts: GithubSource =
         serde_json::from_str(r#"{"broker":"B","labels":{"org":"CycleFive","tag":"claude"}}"#).unwrap();
-    block_on(poll_claims(f, &me, &opts, prev, at)).unwrap()
+    let selves = Selves::github(&me, &Identities::default());
+    block_on(poll_claims(f, &selves, &opts, prev, at)).unwrap()
 }
 
 fn key(n: u64) -> String {
@@ -148,7 +150,10 @@ fn a_search_that_times_out_fails_the_poll() {
     };
     let opts: GithubSource =
         serde_json::from_str(r#"{"broker":"B","labels":{"org":"CycleFive","tag":"claude"}}"#).unwrap();
-    let e = block_on(poll_claims(&f, &me, &opts, None, now())).err().unwrap();
+    let selves = Selves::github(&me, &Identities::default());
+    let e = block_on(poll_claims(&f, &selves, &opts, None, now()))
+        .err()
+        .unwrap();
     assert_eq!(e.to_string(), "timed out: no complete answer within 20 s");
 }
 

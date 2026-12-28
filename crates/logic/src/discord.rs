@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::DiscordSource;
-use crate::feed::{get_json, FeedClient, Identity, Poll, PollError};
+use crate::feed::{get_json, FeedClient, Poll, PollError};
+use crate::identity::Selves;
 use crate::record::{truncate, Kind, NewRecord, Src};
 
 const PAGE: usize = 50;
@@ -203,7 +204,7 @@ fn jump_url(guild_id: &str, channel_id: &str, message_id: &str) -> String {
 
 pub async fn poll_channel(
     feed: &impl FeedClient,
-    me: &Identity,
+    selves: &Selves,
     channel_id: &str,
     opts: &DiscordSource,
     prev: Option<DiscordState>,
@@ -316,6 +317,7 @@ pub async fn poll_channel(
             id: format!("dc:gap:{channel_id}:{newest}"),
             ts: now.to_string(),
             actor: String::new(),
+            actor_id: String::new(),
             reference: reference.clone(),
             title: "messages may have been skipped".to_string(),
             body: String::new(),
@@ -329,7 +331,7 @@ pub async fn poll_channel(
         if m.kind != 0 && m.kind != 19 {
             continue;
         }
-        if opts.skip_self && m.author.id == me.id {
+        if opts.skip_self && selves.is_user(&m.author.id, &m.author.username) {
             continue;
         }
         let mut body = truncate(&m.content, BODY_MAX, "");
@@ -340,12 +342,12 @@ pub async fn poll_channel(
             body.push_str(&format!("\n[embed] {title}"));
         }
         let mut tags = Vec::new();
-        if m.mentions.iter().any(|u| u.id == me.id) {
+        if m.mentions.iter().any(|u| selves.is_user(&u.id, "")) {
             tags.push("routed:mention".to_string());
         }
         if m.referenced_message
             .as_ref()
-            .is_some_and(|r| r.author.id == me.id)
+            .is_some_and(|r| selves.is_user(&r.author.id, ""))
         {
             tags.push("routed:reply".to_string());
         }
@@ -355,6 +357,7 @@ pub async fn poll_channel(
             id: format!("dc:{id}"),
             ts: m.timestamp.clone(),
             actor: m.author.display(),
+            actor_id: m.author.id.clone(),
             reference: reference.clone(),
             title: String::new(),
             body,
@@ -377,7 +380,7 @@ pub async fn poll_channel(
                 let list = if *count > stored.len() && stored.len() < REACTOR_CAP {
                     let users = fetch_reactors(feed, channel_id, message_id, key).await?;
                     for u in &users {
-                        if stored.contains(&u.id) || (opts.skip_self && u.id == me.id) {
+                        if stored.contains(&u.id) || (opts.skip_self && selves.is_user(&u.id, &u.username)) {
                             continue;
                         }
                         records.push(NewRecord {
@@ -386,6 +389,7 @@ pub async fn poll_channel(
                             id: format!("dc:react:{message_id}:{key}:{}", u.id),
                             ts: now.to_string(),
                             actor: u.display(),
+                            actor_id: u.id.clone(),
                             reference: reference.clone(),
                             title: String::new(),
                             body: body.clone(),

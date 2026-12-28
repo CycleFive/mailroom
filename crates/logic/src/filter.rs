@@ -46,9 +46,12 @@ fn run_rules(mut record: NewRecord, rules: &[Rule]) -> Option<NewRecord> {
 pub fn matches(when: &When, record: &NewRecord) -> bool {
     let actor = record.actor.to_lowercase();
     let actor_is = |a: &String| a.to_lowercase() == actor;
+    let actor_id_is = |a: &String| a == &record.actor_id;
     (when.kind.is_empty() || when.kind.contains(&record.kind))
         && (when.actor.is_empty() || when.actor.iter().any(actor_is))
         && (when.actor_not.is_empty() || !when.actor_not.iter().any(actor_is))
+        && (when.actor_id.is_empty() || when.actor_id.iter().any(actor_id_is))
+        && (when.actor_id_not.is_empty() || !when.actor_id_not.iter().any(actor_id_is))
         && (when.reference.is_empty() || when.reference.contains(&record.reference))
         && (when.tag.is_empty() || when.tag.iter().any(|t| record.tags.contains(t)))
         && (when.body_contains.is_empty() || {

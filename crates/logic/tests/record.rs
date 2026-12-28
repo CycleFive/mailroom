@@ -11,6 +11,7 @@ fn record_serializes_in_muse_shape() {
             id: "dc:1".into(),
             ts: "t".into(),
             actor: "Nyx".into(),
+            actor_id: "42".into(),
             reference: "#general".into(),
             title: "".into(),
             body: "hi".into(),
@@ -21,7 +22,7 @@ fn record_serializes_in_muse_shape() {
     };
     assert_eq!(
         serde_json::to_string(&r).unwrap(),
-        r##"{"seq":12,"ts_ingest":"2026-11-18T10:05:00Z","src":"discord","kind":"message","id":"dc:1","ts":"t","actor":"Nyx","ref":"#general","title":"","body":"hi","url":"u","tags":["routed:mention"]}"##
+        r##"{"seq":12,"ts_ingest":"2026-11-18T10:05:00Z","src":"discord","kind":"message","id":"dc:1","ts":"t","actor":"Nyx","actor_id":"42","ref":"#general","title":"","body":"hi","url":"u","tags":["routed:mention"]}"##
     );
 }
 

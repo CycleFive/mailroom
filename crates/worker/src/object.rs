@@ -5,6 +5,7 @@ use std::cell::Cell;
 use mailroom_logic::claims::{self, ClaimsState};
 use mailroom_logic::config::{AgentConfig, Config, GithubTarget, SourceConfig};
 use mailroom_logic::feed::{FeedClient, Identity, Poll};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::mcp::{
     self, checked_limit, AckArgs, AckResult, Mailbox as MailboxTools, MailboxInfo, McpReply, McpRequest,
     ReadMailArgs, ReadMailResult, SourceInfo, TargetInfo, ToolError,
@@ -349,7 +350,9 @@ impl Mailbox {
                     continue;
                 }
                 let started = Date::now().as_millis();
-                let outcome = self.poll_target(sql, &feed, &me, source, index, key, now).await;
+                let outcome = self
+                    .poll_target(sql, &feed, &me, &agent_config.identities, source, index, key, now)
+                    .await;
                 let ms = elapsed_ms(started);
                 match outcome {
                     Ok(done) => log_line(&PollLog {
@@ -409,6 +412,7 @@ impl Mailbox {
         sql: &SqlStorage,
         feed: &impl FeedClient,
         me: &Identity,
+        identities: &Identities,
         source: &SourceConfig,
         index: usize,
         key: &str,
@@ -418,17 +422,19 @@ impl Mailbox {
         match source {
             SourceConfig::Discord(d) => {
                 let previous = store::get_json(sql, &state_key(key)).map_err(prev)?;
-                let poll = discord::poll_channel(feed, me, &d.channels[index], d, previous, &iso(now))
+                let selves = Selves::discord(me, identities);
+                let poll = discord::poll_channel(feed, &selves, &d.channels[index], d, previous, &iso(now))
                     .await
                     .map_err(|e| e.to_string())?;
                 commit(sql, key, source, poll, now).map_err(prev)
             }
             SourceConfig::Github(g) => {
                 let previous_key = state_key(key);
+                let selves = Selves::github(me, identities);
                 match g.target(key) {
                     Some(GithubTarget::Labels(_)) => {
                         let previous = store::get_json(sql, &previous_key).map_err(prev)?;
-                        let poll = claims::poll_claims(feed, me, g, previous, now)
+                        let poll = claims::poll_claims(feed, &selves, g, previous, now)
                             .await
                             .map_err(|e| e.to_string())?;
                         commit(sql, key, source, poll, now).map_err(prev)
@@ -450,7 +456,7 @@ impl Mailbox {
                                 }
                             }
                         };
-                        let poll = github::poll_repo(feed, me, repo, g, previous, now, &claimed)
+                        let poll = github::poll_repo(feed, &selves, repo, g, previous, now, &claimed)
                             .await
                             .map_err(|e| e.to_string())?;
                         commit(sql, key, source, poll, now).map_err(prev)

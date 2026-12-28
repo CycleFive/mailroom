@@ -501,6 +501,63 @@ fn wake_rejects_bad_values() {
 }
 
 #[test]
+fn identities_default_to_none() {
+    let c = Config::parse(GOOD).unwrap();
+    assert!(c.agents["claude"].identities.github.ids.is_empty());
+    assert!(c.agents["claude"].identities.github.logins.is_empty());
+    assert!(c.agents["claude"].identities.discord.ids.is_empty());
+}
+
+#[test]
+fn identities_accept_github_and_discord_ids_and_logins() {
+    let json = r#"{
+      "agents": {
+        "nyx": {
+          "signin": "DISCORD_NYX",
+          "identities": {
+            "github": { "ids": ["351039827"], "logins": ["cycle-five-agent", "cycle-five-nyx[bot]"] },
+            "discord": { "ids": ["111111111111111111"], "logins": ["nyx.agent"] }
+          },
+          "sources": [{ "type": "discord", "broker": "DISCORD_NYX", "channels": ["12345"] }]
+        }
+      }
+    }"#;
+    let c = Config::parse(json).unwrap();
+    let ids = &c.agents["nyx"].identities;
+    assert_eq!(ids.github.ids, ["351039827"]);
+    assert_eq!(ids.github.logins, ["cycle-five-agent", "cycle-five-nyx[bot]"]);
+    assert_eq!(ids.discord.ids, ["111111111111111111"]);
+    assert_eq!(ids.discord.logins, ["nyx.agent"]);
+}
+
+#[test]
+fn identities_are_checked() {
+    let with = |identities: &str| {
+        format!(
+            r#"{{"agents":{{"nyx":{{"signin":"DISCORD_NYX","identities":{identities},"sources":[{{"type":"discord","broker":"DISCORD_NYX","channels":["12345"]}}]}}}}}}"#
+        )
+    };
+    for (identities, want) in [
+        (r#"{"github":{"ids":["abc"]}}"#, "identities.github.ids"),
+        (r#"{"github":{"ids":["1","1"]}}"#, "duplicate"),
+        (
+            r#"{"github":{"logins":["has space"]}}"#,
+            "identities.github.logins",
+        ),
+        (
+            r#"{"github":{"logins":["cycle-five-agent","Cycle-Five-Agent"]}}"#,
+            "duplicate",
+        ),
+        (r#"{"discord":{"ids":["1"]}}"#, "identities.discord.ids"),
+        (r#"{"discord":{"logins":["x"]}}"#, "identities.discord.logins"),
+        (r#"{"github":{"ids":["1"],"extra":true}}"#, "unknown field"),
+    ] {
+        let e = err(&with(identities));
+        assert!(e.contains(want), "{identities}: {e}");
+    }
+}
+
+#[test]
 fn wake_rejects_unknown_fields_including_secrets() {
     // The URL and secret are Worker secrets: a config that tries to carry them fails closed.
     let e = err(&with_wake(

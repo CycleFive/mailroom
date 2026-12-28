@@ -31,6 +31,10 @@ pub struct NewRecord {
     pub id: String,
     pub ts: String,
     pub actor: String,
+    /// Platform user ID of the actor: a Discord snowflake or a GitHub numeric ID, as a string.
+    /// Empty when the upstream item names nobody (a gap, a release note, a failed read).
+    #[serde(default)]
+    pub actor_id: String,
     #[serde(rename = "ref")]
     pub reference: String,
     pub title: String,

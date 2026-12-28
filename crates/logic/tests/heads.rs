@@ -7,6 +7,7 @@ use mailroom_logic::config::{GithubSource, Keep};
 use mailroom_logic::feed::{Identity, Poll};
 use mailroom_logic::filter::apply;
 use mailroom_logic::github::{poll_repo, GithubState};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::record::{Kind, NewRecord};
 use mailroom_logic::time::epoch;
 use pollster::block_on;
@@ -25,6 +26,10 @@ fn me() -> Identity {
         login: "claudeduet[bot]".into(),
         name: "Claude Duet".into(),
     }
+}
+
+fn selves() -> Selves {
+    Selves::github(&me(), &Identities::default())
 }
 
 /// Open pull request 4 by `author`, its head at `sha` on branch `topic` of `head_repo`.
@@ -74,7 +79,16 @@ fn poll(f: &FakeFeed, pulls: &[String], prev: Option<GithubState>, claimed: &[u6
         &format!("[{}]", pulls.join(",")),
     );
     let opts: GithubSource = serde_json::from_str(&format!(r#"{{"broker":"B","repos":["{R}"]}}"#)).unwrap();
-    block_on(poll_repo(f, &me(), R, &opts, prev, epoch(NOW).unwrap(), claimed)).unwrap()
+    block_on(poll_repo(
+        f,
+        &selves(),
+        R,
+        &opts,
+        prev,
+        epoch(NOW).unwrap(),
+        claimed,
+    ))
+    .unwrap()
 }
 
 /// The state after a poll that saw pull request 4 by `author` at `a1`.
@@ -266,7 +280,7 @@ fn poll_labels(f: &FakeFeed, updated: &str, since: &str, prev: Option<ClaimsStat
     f.on(&format!("/repos/{R}/pulls/4/reviews?per_page=100&page=1"), "[]");
     let opts: GithubSource =
         serde_json::from_str(r#"{"broker":"B","labels":{"org":"CycleFive","tag":"claude"}}"#).unwrap();
-    block_on(poll_claims(f, &me(), &opts, prev, epoch(NOW).unwrap())).unwrap()
+    block_on(poll_claims(f, &selves(), &opts, prev, epoch(NOW).unwrap())).unwrap()
 }
 
 #[test]

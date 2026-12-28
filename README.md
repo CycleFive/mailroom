@@ -80,6 +80,7 @@ Every item in every inbox has this shape:
 ```json
 {"seq": 12, "ts_ingest": "2026-11-18T10:05:00Z", "src": "discord", "kind": "message",
  "id": "dc:123456789012345678", "ts": "2026-11-18T10:04:40.123000+00:00", "actor": "Nyx",
+ "actor_id": "111111111111111111",
  "ref": "#general", "title": "", "body": "...",
  "url": "https://discord.com/channels/111111111111111111/222222222222222222/123456789012345678",
  "tags": ["routed:mention"]}
@@ -92,7 +93,8 @@ Every item in every inbox has this shape:
 | `src` | `discord` or `github`. |
 | `kind` | See below. |
 | `id` | Unique per inbox. A second append of the same `id` is ignored, so overlapping polls are harmless. |
-| `ts`, `actor` | When it happened and who did it. |
+| `ts`, `actor` | When it happened and who did it. `actor` is the Discord display name, or the GitHub login. |
+| `actor_id` | The platform user ID of the actor, as a string. Empty when the item names nobody (a gap, a release note, a failed read). Records stored before this field existed read as empty. |
 | `ref` | `#<channel name>` for Discord, `<owner>/<repo>#<number>` for GitHub. |
 | `title`, `body` | An excerpt: Discord content up to 2000 characters (attachment and embed summary lines are appended after the cut), GitHub bodies up to 600 with ` [...]`. |
 | `url` | What the agent needs to act: a Discord jump link (guild, channel, message IDs) or a GitHub `html_url` (repo and number). |
@@ -175,6 +177,7 @@ tick, and unknown fields are rejected.
 | --- | --- | --- |
 | `signin` | required | Name of a service binding to a discord-broker `Feed`, the broker whose Discord application this agent signs in through. Non-empty, only `A-Z`, `0-9`, `_`. It need not be a broker the agent also polls. |
 | `sources` | required | The sources below. |
+| `identities` | none | Other GitHub and Discord accounts that count as this agent; see Who the agent is. |
 | `wake` | none | Opt-in wake webhook; see Wake webhook. Absent: mailroom never POSTs for this agent. |
 
 **Discord source** (`"type": "discord"`)
@@ -185,7 +188,7 @@ tick, and unknown fields are rejected.
 | `channels` | required | Channel IDs. Not empty, no duplicates, each 5-25 ASCII digits. A thread is watched by listing its ID here. |
 | `every_secs` | `120` | Minimum `60` (the cron resolution). |
 | `reactions` | `true` | Record reactions added to recent messages. |
-| `skip_self` | `true` | Items authored by the agent's own bot produce no record. |
+| `skip_self` | `true` | Items authored by any of the agent's accounts on this platform produce no record (see Who the agent is). |
 | `keep` | `"all"` | `"all"` or `"tagged"`. |
 | `rules` | `[]` | See below. |
 
@@ -212,6 +215,8 @@ condition.
 | `kind` | the record's kind (`message`, `reaction`, `gap`, `issue`, `pr`, `issue_comment`, `review_comment`, `review`, `event`) |
 | `actor` | the actor, case-insensitive |
 | `actor_not` | none of these actors |
+| `actor_id` | the actor's platform user ID, exact |
+| `actor_id_not` | none of these platform user IDs |
 | `ref` | the exact `ref` |
 | `tag` | the record already carries one of these tags |
 | `body_contains` | a case-insensitive substring of title plus body |
@@ -221,7 +226,7 @@ is `mine` or starts with `routed:` becomes `untrusted-author`.
 
 **Filter order.** For each new upstream item:
 
-1. `skip_self`: the agent's own items produce no record. They still advance the watermarks.
+1. `skip_self`: items by any of the agent's accounts produce no record. They still advance the watermarks.
 2. Built-in tags are added.
 3. Rules run first to last. A tag rule adds its tag; a drop rule discards the record and
    stops there.
@@ -232,6 +237,28 @@ is `mine` or starts with `routed:` becomes `untrusted-author`.
 `mailroom-core` answers HTTP 500 with `mailroom config: <message>`. It is also logged.
 An agent removed from the config keeps its stored inbox but becomes unreachable. Nothing
 purges it.
+
+**Who the agent is.** Each source already knows the broker bot (`GET /identity` on that
+broker). An agent often acts as more than that: a GitHub user as well as the app bot, or a
+second Discord account. List those on the agent:
+
+```jsonc
+"identities": {
+  "github": { "ids": ["351039827"], "logins": ["cycle-five-agent"] },
+  "discord": { "ids": ["111111111111111111"], "logins": ["nyx.agent"] }
+}
+```
+
+The broker identity is always included; `identities` is additive. GitHub IDs are 1-20 ASCII
+digits; Discord IDs are 5-25 ASCII digits. GitHub logins are `name` or `name[bot]`; Discord
+logins are usernames. Matching prefers the platform user ID and falls back to the login
+(GitHub logins in any case), so a rename still matches when the ID is listed. Those accounts
+are the agent for `skip_self`, `mine`, `routed:mention`, `routed:reply`, `routed:assigned`
+and `routed:review`. A GitHub mention of any listed login, or of a `[bot]` login's slug,
+is `routed:mention`.
+
+Without `identities`, behaviour is unchanged: GitHub uses the broker bot login, Discord
+the broker bot user ID.
 
 **Example** (all IDs are fake):
 
@@ -247,6 +274,7 @@ purges it.
           "reactions": true, "skip_self": true, "keep": "all",
           "rules": [
             { "when": { "kind": ["reaction"], "actor_not": ["Alice"] }, "then": "drop" },
+            { "when": { "actor_id": ["111111111111111111"] }, "then": { "tag": "from:lothrop" } },
             { "when": { "body_contains": ["deploy"] }, "then": { "tag": "deploy" } }
           ] },
         { "type": "github", "broker": "GITHUB", "every_secs": 300,
@@ -392,9 +420,9 @@ A listed login is trusted for both labels, in any repository of the organisation
 asking GitHub, so list only the agents that may hand work to this mailbox: whoever can
 steer a listed agent can route work here. Entries are whole logins (`name` or `name[bot]`),
 matched in any case. Without the list, one agent cannot hand work to another. A mailbox
-that lists its own bot follows what that bot labels for itself, without a claim record
-(`skip_self`). Trust is decided when a label is applied: editing the list affects labels
-applied afterwards. Taking a login off the list does not take back work it already handed
+that lists its own bot follows what that bot, or any other of the agent's GitHub accounts,
+labels for itself, without a claim record (`skip_self`). Trust is decided when a label is
+applied: editing the list affects labels applied afterwards. Taking a login off the list does not take back work it already handed
 over (remove the label to do that), and adding one does not promote an item that already
 got `untrusted-label` (apply the label again). A failed permission lookup leaves the item for the next poll; it never decides
 trust.
@@ -442,8 +470,8 @@ which a pull request is first seen, or handed over, is where it starts. No wake 
   handed over again. Its claim record is keyed to the label event and the reopen together
   and carries the reopen's time; the closing note after it is keyed the same way.
 
-Nothing whose actor is the mailbox's own bot is mailed when `skip_self` is true. Items
-already labelled when `labels` is first turned on are mailed once, on the first poll.
+Nothing whose actor is one of the mailbox's own accounts is mailed when `skip_self` is true.
+Items already labelled when `labels` is first turned on are mailed once, on the first poll.
 
 **An item that cannot be read.** It fails alone: nothing of it is mailed or stored, the
 other items are read as usual, and it is tried again in the next poll, after the others. While
