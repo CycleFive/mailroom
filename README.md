@@ -116,11 +116,12 @@ Tags the poller adds itself:
 | `mine` | GitHub: an event on an issue or PR the agent authored, or a comment or review there by a trusted author. |
 | `claimed` | GitHub: activity on an item handed to the agent by label (see Work handed over by label). |
 | `released` | GitHub: the closing note of such an item. Drop the claim. |
+| `failed` | GitHub: such an item could not be read three polls in a row, so news of it may be missing. Look at it directly (see Work handed over by label). |
 | `untrusted-label` | GitHub: the label was applied by someone GitHub does not report as having triage, write, maintain or admin access to that repository, or by an app or bot that is not in `labels.trusted_labelers`. Not followed. |
 | `untrusted-author` | GitHub: text that would have carried `routed:mention`, `mine` or a rule's `routed:` tag, but its author is not trusted. Kept for the agent to see, not addressed to it. |
 
 Tags starting `routed:` are addressed to the agent. `mine` is activity on its own work.
-`claimed`, `released`, `untrusted-label` and `untrusted-author` do not start with
+`claimed`, `released`, `failed`, `untrusted-label` and `untrusted-author` do not start with
 `routed:`, so they do not call for attention by themselves: they inform. `released` tells
 the agent to drop a claim. Untagged records are context. Rules can add more tags (see
 Configuration).
@@ -280,7 +281,7 @@ due), mailroom looks at the unread records past the cursor and decides whether t
 
 | Field | Default | Rule |
 | --- | --- | --- |
-| `tags` | required | Unread records carrying any of these tags are wakeable. Not empty. Untagged context, `claimed`, `released`, `untrusted-label`, `untrusted-author` and `gap` wake nothing unless listed. |
+| `tags` | required | Unread records carrying any of these tags are wakeable. Not empty. Untagged context, `claimed`, `released`, `failed`, `untrusted-label`, `untrusted-author` and `gap` wake nothing unless listed. |
 | `batch_secs` | `90` | New wakeable mail waits this long after the earliest such record, so a burst becomes one POST. The cron runs once a minute, so the wait rounds up to the next tick. |
 | `min_interval_secs` | `600` | After a delivered wake, further new mail is held (not dropped) this long. Minimum `60`. |
 | `rewake_secs` | `7200` | If the mail a wake covered is still unacknowledged this long after it, POST again (`why: "rewake"`). Minimum `60`. |
@@ -393,7 +394,7 @@ that lists its own bot follows what that bot labels for itself, without a claim 
 (`skip_self`). Trust is decided when a label is applied: editing the list affects labels
 applied afterwards. Taking a login off the list does not take back work it already handed
 over (remove the label to do that), and adding one does not promote an item that already
-got `untrusted-label` (apply the label again). A failed permission lookup fails the poll and is retried; it never decides
+got `untrusted-label` (apply the label again). A failed permission lookup leaves the item for the next poll; it never decides
 trust.
 
 Trust is decided per label, by the item's events and never by the search alone. For each
@@ -431,6 +432,18 @@ more activity.
 
 Nothing whose actor is the mailbox's own bot is mailed when `skip_self` is true. Items
 already labelled when `labels` is first turned on are mailed once, on the first poll.
+
+**An item that cannot be read.** It fails alone: nothing of it is mailed or stored, the
+other items are read as usual, and it is tried again in the next poll, after the others. While
+it lasts the target's `last_error` in `mailbox_info` names the item, the count of polls in a
+row and the error, next to a current `last_ok`. After three polls in a row the item is
+*failed*: one record tagged `failed` says so (it rings no wake), and the item is then tried
+after 10, 20 and 40 minutes and from then on hourly. When it can be read again its mail
+arrives in full and the error goes away. Once three items have failed in one poll no further
+item is started. A rate limit or refused credentials (401, 429, or a 403 that names a rate
+limit) are not the fault of one item: they stop the poll, which keeps what it has read and leaves the rest
+for the next one. A poll that was stopped, or in which three items failed and none could be
+read, does not move `last_ok`.
 
 **Limits.** At most 20 new or changed items are read per poll (the longest-waiting first;
 the rest wait for the next poll), and at most 20 vanished claims are checked per poll.
@@ -479,9 +492,14 @@ webhook.
   pull request, with a `gap` record if that is not enough. Discord reactor lists are
   capped at 100 per message, and reactions from burst reactors are not recorded.
   A `gap` record is never dropped by `rules` or `keep`.
+- **Deadlines.** Each read from a broker, from the request to the last byte of the answer,
+  has 20 seconds. After that it is aborted and the target fails with
+  `timed out: no complete answer within 20 s`; the next target is polled in the same tick.
+  The sign-in calls to a broker have the same deadline.
 - **Failures.** A failed target changes nothing except its status (time and error text),
   and the target is retried when it is next due (after its own `every_secs`), from the
-  same position. Targets fail independently. If a
+  same position. Targets fail independently. In the labels target each item fails on its own
+  (see Work handed over by label). If a
   broker's identity cannot be read, every target of that source fails for the tick.
 
 ## Setup
@@ -610,7 +628,7 @@ command prints the redirect and the address.
 
 | You see | Usually |
 | --- | --- |
-| `mailbox_info` shows a `last_error` on a target | That target's last poll failed; the position has not moved and the target is retried when it is next due (after its own `every_secs`). The text says whether the broker, the allowlist or Discord/GitHub refused. Discord sometimes answers Workers with a 429 because of other traffic on a shared IP; it usually clears. |
+| `mailbox_info` shows a `last_error` on a target | That target's last poll failed; the position has not moved and the target is retried when it is next due (after its own `every_secs`). On a labels target the text can also start `items not read:`; then the poll worked except for the items it names. The text says whether the broker, the allowlist or Discord/GitHub refused. Discord sometimes answers Workers with a 429 because of other traffic on a shared IP; it usually clears. |
 | HTTP 500 `mailroom config: ...` on every call to the core, or "The mailroom is misconfigured" (the door shows it as 502) | The `MAILROOM` var is invalid. While the core is unavailable or misconfigured, every door address except `/` answers 502 (the OAuth endpoints, `/authorize`, `/callback` and every `/<agent>/mcp`), not only the consent page. The page is generic on purpose; the door logs the core's reason as `agents_unavailable` (`status` and `message`), so read it with `wrangler tail` in `door/`. Fix the config and deploy `mailroom-core`. |
 | `404 {"error":"unknown mailbox"}` at `/<agent>/mcp` | The agent is not in the core's config. Check the name, or deploy `mailroom-core` with the agent added (the door picks it up within 60 seconds, sooner when a request names it). |
 | `404` saying "The address of a mailbox is ..." | The client used `/mcp`. Use `<PUBLIC_URL>/<agent>/mcp`. |

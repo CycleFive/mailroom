@@ -7,12 +7,12 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GithubSource, LabelRouting};
-use crate::feed::{get_json, FeedClient, FeedError, Identity, Poll, PollError};
+use crate::feed::{get_json, FeedClient, FeedError, Identity, Poll, PollError, Problem};
 use crate::github::{
     event_record, gap_record, issue_comment_record, review_comment_record, review_record, Comment, Ctx,
     Event, Label, Review, User,
 };
-use crate::record::{Kind, NewRecord, Src};
+use crate::record::{truncate, Kind, NewRecord, Src};
 use crate::time::{epoch, iso};
 
 const PER_PAGE: &str = "100";
@@ -25,6 +25,17 @@ const MAX_READ: usize = 20;
 const MAX_LOOKUPS: usize = 20;
 /// Requests after the search; once this many are made no further item is started.
 const MAX_REQUESTS: usize = 60;
+/// Items that may fail in one poll; after that many no further item is started, so an outage
+/// costs a few requests (and a few deadlines), not one per item.
+const MAX_FAILURES: usize = 3;
+/// Polls in a row an item may fail before it is reported as failed and tried less often.
+const FAILED_AFTER: u32 = 3;
+/// A failed item is tried again after this long, doubling up to the longest wait.
+const RETRY_SECS: i64 = 600;
+const RETRY_MAX_SECS: i64 = 3600;
+/// Failing items named in the target's error; the rest are counted.
+const PROBLEM_ITEMS: usize = 3;
+const ERROR_MAX: usize = 200;
 
 /// Items this mailbox is tracking, keyed "<owner>/<repo>#<number>".
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -33,6 +44,22 @@ pub struct ClaimsState {
     /// Items that were read and are not claims: key -> the `updated_at` they were skipped at.
     #[serde(default)]
     pub skipped: BTreeMap<String, String>,
+    /// Items whose latest read failed. What is stored of them otherwise is as it was before.
+    #[serde(default)]
+    pub failing: BTreeMap<String, Failure>,
+}
+
+/// How long an item has been failing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Failure {
+    /// Polls in a row that tried the item and failed.
+    pub polls: u32,
+    /// When the first of them ran.
+    pub since: String,
+    /// The latest error.
+    pub error: String,
+    /// Epoch seconds before which the item is not tried again.
+    pub retry_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,7 +164,7 @@ async fn trusted_labeler(
     routing: &LabelRouting,
     repo: &str,
     login: &str,
-) -> Result<bool, PollError> {
+) -> Result<bool, FeedError> {
     if routing.trusts(login) {
         return Ok(true);
     }
@@ -154,7 +181,7 @@ async fn trusted_labeler(
         Ok(p) => Ok(matches!(p.permission.as_str(), "admin" | "write")
             || matches!(p.role_name.as_str(), "admin" | "maintain" | "write" | "triage")),
         Err(e) if bad_status(&e, &[404]) => Ok(false),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -164,7 +191,7 @@ async fn paged<T: serde::de::DeserializeOwned>(
     feed: &impl FeedClient,
     path: &str,
     lead: &[(&str, &str)],
-) -> Result<(Vec<T>, bool), PollError> {
+) -> Result<(Vec<T>, bool), FeedError> {
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
         let page = page.to_string();
@@ -249,6 +276,90 @@ fn closing_note(repo: &str, number: &str, key: &str, claim: &Claim, why: &str, n
     }
 }
 
+impl ClaimsState {
+    /// Notes that reading `key` (at `url`) failed with `error`. The record is the report that
+    /// the item has now failed `FAILED_AFTER` polls in a row, written once per run of failures.
+    fn note_failure(&mut self, key: &str, url: &str, error: &FeedError, now_epoch: i64) -> Option<NewRecord> {
+        let (repo, number) = key.rsplit_once('#')?;
+        let f = self.failing.entry(key.to_string()).or_insert_with(|| Failure {
+            polls: 0,
+            since: iso(now_epoch),
+            error: String::new(),
+            retry_at: 0,
+        });
+        f.polls = f.polls.saturating_add(1);
+        f.error = truncate(&error.to_string(), ERROR_MAX, "");
+        f.retry_at = match f.polls.checked_sub(FAILED_AFTER) {
+            None => now_epoch,
+            Some(n) => now_epoch + (RETRY_SECS << n.min(8)).min(RETRY_MAX_SECS),
+        };
+        (f.polls == FAILED_AFTER).then(|| NewRecord {
+            src: Src::Github,
+            kind: Kind::Event,
+            id: format!("gh:{repo}:failed:{number}:{}", f.since),
+            ts: iso(now_epoch),
+            actor: String::new(),
+            reference: key.to_string(),
+            title: format!("failed: could not be read {} polls in a row", f.polls),
+            body: format!(
+                "{}. It is still tried, less often. Until that works its news is missing here, so look at the item directly.",
+                f.error
+            ),
+            url: url.to_string(),
+            tags: vec!["failed".to_string()],
+            untrusted_author: false,
+        })
+    }
+
+    /// Whether `key` failed so often that it is not to be tried yet.
+    fn waits(&self, key: &str, now_epoch: i64) -> bool {
+        self.failing.get(key).is_some_and(|f| f.retry_at > now_epoch)
+    }
+
+    /// The target's error: why the poll stopped early, if it did, and the items that fail.
+    fn problem(&self, stopped: Option<FeedError>, nothing_read: bool) -> Option<Problem> {
+        let mut parts = Vec::new();
+        if let Some(e) = &stopped {
+            let e = truncate(&e.to_string(), ERROR_MAX, "");
+            parts.push(format!("stopped early, the rest waits for the next poll: {e}"));
+        }
+        if !self.failing.is_empty() {
+            let mut worst: Vec<(&String, &Failure)> = self.failing.iter().collect();
+            worst.sort_by_key(|(_, f)| std::cmp::Reverse(f.polls));
+            let named: Vec<String> = worst
+                .iter()
+                .take(PROBLEM_ITEMS)
+                .map(|(k, f)| {
+                    let state = if f.polls >= FAILED_AFTER {
+                        "failed"
+                    } else {
+                        "failing"
+                    };
+                    format!("{k} {state}, {} in a row since {}: {}", f.polls, f.since, f.error)
+                })
+                .collect();
+            let more = match worst.len().saturating_sub(PROBLEM_ITEMS) {
+                0 => String::new(),
+                n => format!("; and {n} more"),
+            };
+            parts.push(format!("items not read: {}{more}", named.join("; ")));
+        }
+        (!parts.is_empty()).then(|| Problem {
+            message: parts.join("; "),
+            stopped: stopped.is_some() || nothing_read,
+        })
+    }
+}
+
+/// An item that may count, with the labels it carries: each is its configured name and the
+/// name the item shows (any case).
+struct Counted<'a> {
+    key: String,
+    repo: &'a str,
+    item: &'a Found,
+    labels: Vec<(&'a str, &'a str)>,
+}
+
 /// One poll of a source's labels target. `opts.labels` must be set (else a `PollError`).
 pub async fn poll_claims(
     feed: &impl FeedClient,
@@ -284,8 +395,7 @@ pub async fn poll_claims(
     let over_budget = || feed.used.get() >= MAX_REQUESTS;
 
     let prev = prev.unwrap_or_default();
-    let mut claims = prev.claims.clone();
-    let mut skipped = prev.skipped.clone();
+    let mut state = prev.clone();
     let mut records: Vec<NewRecord> = Vec::new();
     if found.total_count > found.items.len() as u64 {
         records.push(NewRecord {
@@ -306,13 +416,6 @@ pub async fn poll_claims(
     }
 
     // The items that may count: open (the search says so), and carrying a label that applies.
-    // A label is its configured name and the name the item shows (any case).
-    struct Counted<'a> {
-        key: String,
-        repo: &'a str,
-        item: &'a Found,
-        labels: Vec<(&'a str, &'a str)>,
-    }
     let mut counted: Vec<Counted> = Vec::new();
     for item in &found.items {
         let Some((_, repo)) = item.repository_url.split_once("/repos/") else {
@@ -346,21 +449,187 @@ pub async fn poll_claims(
 
     let mut to_read: Vec<&Counted> = counted
         .iter()
-        .filter(|c| match claims.get(&c.key) {
+        .filter(|c| match state.claims.get(&c.key) {
             Some(k) => k.updated_at != c.item.updated_at,
-            None => skipped.get(&c.key) != Some(&c.item.updated_at),
+            None => state.skipped.get(&c.key) != Some(&c.item.updated_at),
         })
         .collect();
-    to_read.sort_by(|a, b| by_age((&a.item.updated_at, &a.key), (&b.item.updated_at, &b.key)));
+    let changed: BTreeSet<&str> = to_read.iter().map(|c| c.key.as_str()).collect();
+    to_read.retain(|c| !state.waits(&c.key, now_epoch));
+    // The items that failed last time come last, so they cannot crowd out the others.
+    to_read.sort_by(|a, b| {
+        let failing = |c: &Counted| state.failing.contains_key(&c.key);
+        failing(a)
+            .cmp(&failing(b))
+            .then_with(|| by_age((&a.item.updated_at, &a.key), (&b.item.updated_at, &b.key)))
+    });
     to_read.truncate(MAX_READ);
 
-    let mut trust: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut reader = Reader {
+        feed,
+        me,
+        opts,
+        routing,
+        assigned: &assigned,
+        review: &review,
+        now_epoch,
+        trust: BTreeMap::new(),
+    };
+    let (mut successes, mut failures) = (0, 0);
+    let mut stopped: Option<FeedError> = None;
     for c in to_read {
         // What was not reached waits for the next poll, its stored state untouched.
-        if over_budget() {
+        if over_budget() || failures >= MAX_FAILURES {
             break;
         }
-        let (repo, item, n) = (c.repo, c.item, c.item.number);
+        let mut news = Vec::new();
+        match reader.read(c, state.claims.get(&c.key), &mut news).await {
+            Ok(Some(claim)) => {
+                state.claims.insert(c.key.clone(), claim);
+                state.skipped.remove(&c.key);
+            }
+            Ok(None) => {
+                if !state.claims.contains_key(&c.key) {
+                    state.skipped.insert(c.key.clone(), c.item.updated_at.clone());
+                }
+            }
+            Err(e) if e.is_blanket() => {
+                stopped = Some(e);
+                break;
+            }
+            // Nothing of what was read is used: the item is as it was before, and read again.
+            Err(e) => {
+                failures += 1;
+                records.extend(state.note_failure(&c.key, &c.item.html_url, &e, now_epoch));
+                continue;
+            }
+        }
+        successes += 1;
+        state.failing.remove(&c.key);
+        records.append(&mut news);
+    }
+    if !found.incomplete_results {
+        let listed: BTreeSet<String> = found
+            .items
+            .iter()
+            .filter_map(|i| {
+                let (_, repo) = i.repository_url.split_once("/repos/")?;
+                Some(format!("{repo}#{}", i.number))
+            })
+            .collect();
+        state.skipped.retain(|k, _| listed.contains(k));
+    }
+
+    // Claims the search no longer returns: closed, unlabelled, moved or gone, or the search lagged.
+    if !found.incomplete_results && stopped.is_none() {
+        let mut vanished: Vec<(&String, &Claim)> = prev
+            .claims
+            .iter()
+            .filter(|(k, _)| !counted_keys.contains(k.as_str()) && !state.waits(k, now_epoch))
+            .collect();
+        vanished.sort_by(|a, b| {
+            let failing = |k: &String| state.failing.contains_key(k);
+            failing(a.0)
+                .cmp(&failing(b.0))
+                .then_with(|| by_age((&a.1.updated_at, a.0), (&b.1.updated_at, b.0)))
+        });
+        vanished.truncate(MAX_LOOKUPS);
+        for (key, claim) in vanished {
+            if over_budget() || failures >= MAX_FAILURES {
+                break;
+            }
+            let Some((repo, number)) = key.rsplit_once('#') else {
+                continue;
+            };
+            let why = match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{number}"), &[]).await {
+                Ok(l) => {
+                    let has = |name: &str| l.labels.iter().any(|x| x.name.eq_ignore_ascii_case(name));
+                    let counts = has(&assigned) || (l.pull_request.is_some() && has(&review));
+                    // A transferred or renamed item answers under its new repository.
+                    let here = l
+                        .repository_url
+                        .split_once("/repos/")
+                        .is_none_or(|(_, r)| r.eq_ignore_ascii_case(repo));
+                    if !here {
+                        "gone"
+                    } else if l.state != "open" {
+                        "closed"
+                    } else if !counts {
+                        "label removed"
+                    } else {
+                        successes += 1;
+                        state.failing.remove(key);
+                        continue;
+                    }
+                }
+                Err(e) if bad_status(&e, &[404, 410]) => "gone",
+                Err(e) if e.is_blanket() => {
+                    stopped = Some(e);
+                    break;
+                }
+                Err(e) => {
+                    failures += 1;
+                    let failed = state.note_failure(key, &claim.url, &e, now_epoch);
+                    // An untrusted claim is not followed, so there is no news to miss.
+                    records.extend(failed.filter(|_| claim.trusted));
+                    continue;
+                }
+            };
+            successes += 1;
+            state.claims.remove(key);
+            state.failing.remove(key);
+            if claim.trusted {
+                records.push(closing_note(repo, number, key, claim, why, now_epoch));
+            }
+        }
+    }
+
+    // A failure is remembered while the item still waits to be read or looked up.
+    let ClaimsState { claims, failing, .. } = &mut state;
+    failing.retain(|k, _| {
+        if counted_keys.contains(k.as_str()) {
+            changed.contains(k.as_str())
+        } else {
+            claims.contains_key(k) || found.incomplete_results
+        }
+    });
+
+    // Stable: ties keep the order they were written in.
+    records.sort_by_key(|r| epoch(&r.ts));
+    let problem = state.problem(stopped, successes == 0 && failures >= MAX_FAILURES);
+    Ok(Poll {
+        records,
+        state,
+        problem,
+    })
+}
+
+/// Reads one item at a time, remembering whose labels are trusted.
+struct Reader<'a, F> {
+    feed: &'a F,
+    me: &'a Identity,
+    opts: &'a GithubSource,
+    routing: &'a LabelRouting,
+    assigned: &'a str,
+    review: &'a str,
+    now_epoch: i64,
+    /// (repository, login) -> whether that login may hand work out there.
+    trust: BTreeMap<(String, String), bool>,
+}
+
+impl<F: FeedClient> Reader<'_, F> {
+    /// Reads `c` and adds what is new to `records`. `None`: it is not a claim, or nothing can be
+    /// decided about it, and what is stored of it (`prior`) stays. On `Err` the records are
+    /// not to be used.
+    async fn read(
+        &mut self,
+        c: &Counted<'_>,
+        prior: Option<&Claim>,
+        records: &mut Vec<NewRecord>,
+    ) -> Result<Option<Claim>, FeedError> {
+        let (repo, item, n, now_epoch) = (c.repo, c.item, c.item.number, self.now_epoch);
+        let (feed, me, opts, routing) = (self.feed, self.me, self.opts, self.routing);
+        let (assigned, review) = (self.assigned, self.review);
         let (evs, cut) = paged::<Event>(feed, &format!("/repos/{repo}/issues/{n}/events"), &[]).await?;
         if cut {
             // The list is oldest first: the newest events are missing, so nothing is decided.
@@ -372,14 +641,10 @@ pub async fn poll_claims(
                 &item.updated_at,
                 now_epoch,
             ));
-            if !claims.contains_key(&c.key) {
-                skipped.insert(c.key.clone(), item.updated_at.clone());
-            }
-            continue;
+            return Ok(None);
         }
-        let prior = claims.get(&c.key).cloned();
-        let (is_new, was_trusted) = (prior.is_none(), prior.as_ref().is_some_and(|p| p.trusted));
-        let mut claim = prior.clone().unwrap_or_else(|| Claim {
+        let (is_new, was_trusted) = (prior.is_none(), prior.is_some_and(|p| p.trusted));
+        let mut claim = prior.cloned().unwrap_or_else(|| Claim {
             is_pr: item.pull_request.is_some(),
             title: String::new(),
             url: String::new(),
@@ -401,9 +666,9 @@ pub async fn poll_claims(
         };
         // The labels the events say are on: the newest `labeled` event, not cancelled.
         let mut by_events: Vec<(&str, &Event)> = Vec::new();
-        let mut names = vec![assigned.as_str()];
+        let mut names = vec![assigned];
         if item.pull_request.is_some() {
-            names.push(review.as_str());
+            names.push(review);
         }
         for cfg in names {
             let Some(on) = evs
@@ -425,7 +690,7 @@ pub async fn poll_claims(
             match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{n}"), &[]).await {
                 Ok(l) => Some(l),
                 Err(e) if bad_status(&e, &[404, 410]) => None,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         } else {
             None
@@ -437,8 +702,7 @@ pub async fn poll_claims(
         let live: Vec<(&str, &Event)> = by_events.into_iter().filter(|(cfg, _)| on_item(cfg)).collect();
         if live.is_empty() && is_new {
             // Not a claim (yet): nothing is stored, and it is not read again until it changes.
-            skipped.insert(c.key.clone(), item.updated_at.clone());
-            continue;
+            return Ok(None);
         }
 
         let bot = me.login.as_str();
@@ -462,11 +726,11 @@ pub async fn poll_claims(
             }
             let actor = e.actor_login();
             let slot = (repo.to_string(), actor.to_string());
-            let ok = match trust.get(&slot) {
+            let ok = match self.trust.get(&slot) {
                 Some(ok) => *ok,
                 None => {
                     let ok = trusted_labeler(feed, routing, repo, actor).await?;
-                    trust.insert(slot, ok);
+                    self.trust.insert(slot, ok);
                     ok
                 }
             };
@@ -526,7 +790,7 @@ pub async fn poll_claims(
             .iter()
             .any(|(cfg, _)| claim.label_events.get(*cfg).is_some_and(|l| l.trusted));
         if was_trusted && !claim.trusted {
-            if let Some(p) = &prior {
+            if let Some(p) = prior {
                 records.push(closing_note(
                     repo,
                     &n.to_string(),
@@ -542,7 +806,7 @@ pub async fn poll_claims(
         // which a claim becomes trusted reads it once either way.
         let turned = claim.trusted && !was_trusted;
         // The reopen behind a claim record was mailed with it.
-        let behind_reopen = prior.as_ref().map_or(0, |p| p.reopened_event);
+        let behind_reopen = prior.map_or(0, |p| p.reopened_event);
         let watched = opts.repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
         if claim.trusted && (turned || !watched) {
             let since = if turned {
@@ -554,7 +818,7 @@ pub async fn poll_claims(
                 claim.since.clone()
             };
             for e in evs.iter().filter(|e| at_or_after(&e.created_at, &since)) {
-                let own_label = named(e, "labeled", &assigned) || named(e, "labeled", &review);
+                let own_label = named(e, "labeled", assigned) || named(e, "labeled", review);
                 if own_label
                     || reopens_used.contains(&e.id)
                     || e.id == behind_reopen
@@ -629,70 +893,6 @@ pub async fn poll_claims(
 
         claim.updated_at = item.updated_at.clone();
         claim.since = item.updated_at.clone();
-        claims.insert(c.key.clone(), claim);
-        skipped.remove(&c.key);
+        Ok(Some(claim))
     }
-    if !found.incomplete_results {
-        let listed: BTreeSet<String> = found
-            .items
-            .iter()
-            .filter_map(|i| {
-                let (_, repo) = i.repository_url.split_once("/repos/")?;
-                Some(format!("{repo}#{}", i.number))
-            })
-            .collect();
-        skipped.retain(|k, _| listed.contains(k));
-    }
-
-    // Claims the search no longer returns: closed, unlabelled, moved or gone, or the search lagged.
-    if !found.incomplete_results {
-        let mut vanished: Vec<(&String, &Claim)> = prev
-            .claims
-            .iter()
-            .filter(|(k, _)| !counted_keys.contains(k.as_str()))
-            .collect();
-        vanished.sort_by(|a, b| by_age((&a.1.updated_at, a.0), (&b.1.updated_at, b.0)));
-        vanished.truncate(MAX_LOOKUPS);
-        for (key, claim) in vanished {
-            if over_budget() {
-                break;
-            }
-            let Some((repo, number)) = key.rsplit_once('#') else {
-                continue;
-            };
-            let why = match get_json::<Looked>(feed, &format!("/repos/{repo}/issues/{number}"), &[]).await {
-                Ok(l) => {
-                    let has = |name: &str| l.labels.iter().any(|x| x.name.eq_ignore_ascii_case(name));
-                    let counts = has(&assigned) || (l.pull_request.is_some() && has(&review));
-                    // A transferred or renamed item answers under its new repository.
-                    let here = l
-                        .repository_url
-                        .split_once("/repos/")
-                        .is_none_or(|(_, r)| r.eq_ignore_ascii_case(repo));
-                    if !here {
-                        "gone"
-                    } else if l.state != "open" {
-                        "closed"
-                    } else if !counts {
-                        "label removed"
-                    } else {
-                        continue;
-                    }
-                }
-                Err(e) if bad_status(&e, &[404, 410]) => "gone",
-                Err(e) => return Err(e.into()),
-            };
-            claims.remove(key);
-            if claim.trusted {
-                records.push(closing_note(repo, number, key, claim, why, now_epoch));
-            }
-        }
-    }
-
-    // Stable: ties keep the order they were written in.
-    records.sort_by_key(|r| epoch(&r.ts));
-    Ok(Poll {
-        records,
-        state: ClaimsState { claims, skipped },
-    })
 }

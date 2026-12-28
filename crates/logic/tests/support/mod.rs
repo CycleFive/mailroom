@@ -9,6 +9,7 @@ use mailroom_logic::feed::{FeedClient, FeedError};
 enum Reply {
     Body(String),
     Status(u16),
+    Error(FeedError),
 }
 
 #[derive(Default)]
@@ -45,6 +46,12 @@ impl FakeFeed {
             .insert(path_and_query.to_string(), Reply::Status(status));
     }
 
+    pub fn fail_with(&self, path_and_query: &str, error: FeedError) {
+        self.replies
+            .borrow_mut()
+            .insert(path_and_query.to_string(), Reply::Error(error));
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
@@ -64,6 +71,7 @@ impl FeedClient for FakeFeed {
                 status: *status,
                 message: format!("fake failure for {key}"),
             }),
+            Some(Reply::Error(e)) => Err(e.clone()),
             None => Err(FeedError::Status {
                 status: if self.strict { 599 } else { 404 },
                 message: format!("no fake registered for {key}"),

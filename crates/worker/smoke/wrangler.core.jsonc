@@ -13,6 +13,8 @@
   "vars": {
     // TEST-ONLY: makes every target due on every tick, so the smoke test need not wait for every_secs.
     "MAILROOM_FORCE_DUE": "true",
+    // TEST-ONLY: a short deadline on broker reads, so the targets that hang cost seconds.
+    "MAILROOM_READ_TIMEOUT_SECS": "2",
     // TEST-ONLY stand-ins for the wake Worker secrets: a local sink started by run.sh.
     // Real deployments bind these with `wrangler secret put`, never as vars.
     "WAKE_URL_DELTA": "http://127.0.0.1:8798/ok",
@@ -46,6 +48,15 @@
         "gamma": {
           "signin": "ABSENT_BROKER",
           "sources": [{ "type": "discord", "broker": "FEED", "every_secs": 60, "channels": ["20000"] }]
+        },
+        // Two channels that hang (no answer, and an answer whose body never ends) before one that
+        // works, and a labels target with one item that cannot be read.
+        "zeta": {
+          "signin": "FEED",
+          "sources": [
+            { "type": "discord", "broker": "FEED", "every_secs": 60, "channels": ["60000", "70000", "20000"] },
+            { "type": "github", "broker": "FEED", "every_secs": 60, "labels": { "org": "smoke", "tag": "zeta" } }
+          ]
         }
       }
     }
