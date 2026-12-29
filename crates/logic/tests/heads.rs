@@ -78,6 +78,11 @@ fn poll(f: &FakeFeed, pulls: &[String], prev: Option<GithubState>, claimed: &[u6
         &format!("{base}/pulls?state=all&sort=updated&direction=desc&per_page=50"),
         &format!("[{}]", pulls.join(",")),
     );
+    f.on(&base, r#"{"default_branch":"master"}"#);
+    f.on(
+        &format!("{base}/actions/runs?per_page=50"),
+        r#"{"total_count":0,"workflow_runs":[]}"#,
+    );
     let opts: GithubSource = serde_json::from_str(&format!(r#"{{"broker":"B","repos":["{R}"]}}"#)).unwrap();
     block_on(poll_repo(
         f,

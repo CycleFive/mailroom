@@ -33,6 +33,7 @@ fn kinds_are_snake_case() {
         r#""issue_comment""#
     );
     assert_eq!(serde_json::to_string(&Kind::Pr).unwrap(), r#""pr""#);
+    assert_eq!(serde_json::to_string(&Kind::Ci).unwrap(), r#""ci""#);
 }
 
 #[test]

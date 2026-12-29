@@ -1,11 +1,11 @@
 //! Polls one GitHub repository: new issues, pull requests, comments, reviews and events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GithubSource, LabelRouting};
-use crate::feed::{get_json, FeedClient, Poll, PollError};
+use crate::feed::{get_json, FeedClient, FeedError, Poll, PollError};
 use crate::identity::Selves;
 use crate::record::{truncate, Kind, NewRecord, Src, UNTRUSTED_AUTHOR};
 use crate::time::{epoch, iso};
@@ -28,6 +28,14 @@ const OVERLAP_SECS: i64 = 60;
 const PUSHES: &str = "30";
 /// A pull request's head commit changed: earlier verdicts do not cover the new one.
 pub const HEAD_TAG: &str = "routed:head";
+/// A workflow run failed on the repository's default branch.
+pub const CI_MASTER_FAILURE: &str = "ci:master-failure";
+/// A workflow run failed on a pull request the agent authored.
+pub const CI_FAILURE: &str = "ci:failure";
+/// Recent workflow runs read per poll.
+const CI_RUNS: &str = "50";
+/// Conclusions treated as a failed run.
+const CI_FAILED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const EVENT_KINDS: [&str; 6] = [
     "assigned",
     "labeled",
@@ -49,6 +57,14 @@ pub struct GithubState {
     /// The last seen head commit of each open pull request, by number.
     #[serde(default)]
     pub heads: BTreeMap<u64, String>,
+    /// Failed workflow keys already recorded (`{workflow_id}:{head_sha}`), so a rerun
+    /// of the same commit does not mail twice.
+    #[serde(default)]
+    pub ci_seen: BTreeSet<String>,
+    /// False until the first successful read of workflow runs. The first such read
+    /// records the failures already there and mails none of them.
+    #[serde(default)]
+    pub ci_ready: bool,
 }
 
 #[derive(Clone, Deserialize, Default)]
@@ -111,6 +127,49 @@ struct Push {
     timestamp: String,
     #[serde(default)]
     actor: Option<User>,
+}
+
+/// `GET /repos/{repo}`: only the default branch is needed.
+#[derive(Deserialize)]
+struct RepoInfo {
+    #[serde(default)]
+    default_branch: String,
+}
+
+/// `GET /repos/{repo}/actions/runs`.
+#[derive(Deserialize)]
+struct WorkflowRuns {
+    #[serde(default)]
+    workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRun {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    workflow_id: u64,
+    #[serde(default)]
+    head_branch: String,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    actor: Option<User>,
+    #[serde(default)]
+    pull_requests: Vec<RunPull>,
+}
+
+#[derive(Deserialize)]
+struct RunPull {
+    number: u64,
 }
 
 /// An entry of `/issues` or `/pulls`; the fields not present on one are defaulted.
@@ -508,6 +567,140 @@ pub(crate) async fn head_record(
     Some(r)
 }
 
+/// Whether a Feed refusal means workflow runs cannot be read (missing permission or
+/// an older broker), as opposed to a transient failure of the whole poll.
+fn ci_unavailable(err: &FeedError) -> bool {
+    matches!(
+        err,
+        FeedError::Status {
+            status: 403 | 404,
+            ..
+        }
+    )
+}
+
+fn ci_key(run: &WorkflowRun) -> String {
+    format!("{}:{}", run.workflow_id, run.head_sha)
+}
+
+fn run_failed(run: &WorkflowRun) -> bool {
+    run.status == "completed"
+        && run.conclusion.as_deref().is_some_and(|c| CI_FAILED.contains(&c))
+        && !run.head_sha.is_empty()
+}
+
+/// The owned pull request this run belongs to, if any: listed on the run, or sharing its head SHA.
+fn owned_pr_for_run(run: &WorkflowRun, owned: &[&Item]) -> Option<u64> {
+    for pr in owned {
+        if run.pull_requests.iter().any(|p| p.number == pr.number) {
+            return Some(pr.number);
+        }
+    }
+    for pr in owned {
+        if let Some(head) = pr.head.as_ref() {
+            if !head.sha.is_empty() && head.sha == run.head_sha {
+                return Some(pr.number);
+            }
+        }
+    }
+    None
+}
+
+fn ci_record(ctx: &Ctx<'_>, run: &WorkflowRun, default_branch: &str, owned: &[&Item]) -> Option<NewRecord> {
+    if !run_failed(run) {
+        return None;
+    }
+    let owned_number = owned_pr_for_run(run, owned);
+    let on_default = !default_branch.is_empty() && run.head_branch == default_branch;
+    let (tag, reference) = if on_default {
+        (CI_MASTER_FAILURE, format!("{}@{}", ctx.repo, default_branch))
+    } else {
+        let number = owned_number?;
+        (CI_FAILURE, format!("{}#{number}", ctx.repo))
+    };
+    let actor = run.actor.clone().unwrap_or_default();
+    let conclusion = run.conclusion.as_deref().unwrap_or("failure");
+    let mut r = ctx.record(
+        Kind::Ci,
+        format!("ci:{}", ci_key(run)),
+        &run.updated_at,
+        &actor.login,
+        &actor.id,
+        owned_number.unwrap_or(0),
+    );
+    r.reference = reference;
+    r.title = if run.name.is_empty() {
+        format!("workflow {}", run.workflow_id)
+    } else {
+        run.name.clone()
+    };
+    r.body = format!(
+        "{} {} on {} ({}) at {}",
+        ctx.repo,
+        r.title,
+        if on_default {
+            default_branch
+        } else {
+            run.head_branch.as_str()
+        },
+        conclusion,
+        run.head_sha
+    );
+    r.url = run.html_url.clone();
+    r.tags.push(tag.to_string());
+    Some(r)
+}
+
+/// Reads recent workflow runs and returns new CI failure records plus the CI state to store.
+/// A 403 or 404 leaves the previous CI state untouched and does not fail the poll.
+async fn poll_ci(
+    feed: &impl FeedClient,
+    ctx: &Ctx<'_>,
+    pulls: &[Item],
+    prev_seen: &BTreeSet<String>,
+    prev_ready: bool,
+) -> Result<(Vec<NewRecord>, BTreeSet<String>, bool), PollError> {
+    let repo = match get_json::<RepoInfo>(feed, &format!("/repos/{}", ctx.repo), &[]).await {
+        Ok(info) => info,
+        Err(e) if ci_unavailable(&e) => {
+            return Ok((Vec::new(), prev_seen.clone(), prev_ready));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let runs = match get_json::<WorkflowRuns>(
+        feed,
+        &format!("/repos/{}/actions/runs", ctx.repo),
+        &[("per_page", CI_RUNS)],
+    )
+    .await
+    {
+        Ok(list) => list.workflow_runs,
+        Err(e) if ci_unavailable(&e) => {
+            return Ok((Vec::new(), prev_seen.clone(), prev_ready));
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let owned: Vec<&Item> = pulls.iter().filter(|p| ctx.is_self(&p.user)).collect();
+
+    let mut seen = prev_seen.clone();
+    let mut records = Vec::new();
+    for run in &runs {
+        let Some(record) = ci_record(ctx, run, &repo.default_branch, &owned) else {
+            continue;
+        };
+        let key = ci_key(run);
+        if !prev_ready {
+            seen.insert(key);
+            continue;
+        }
+        if seen.insert(key) {
+            records.push(record);
+        }
+    }
+    Ok((records, seen, true))
+}
+
 /// A `gap` record: `list` of `repo` may have skipped items.
 pub(crate) fn gap_record(repo: &str, list: &str, now_epoch: i64) -> NewRecord {
     NewRecord {
@@ -669,6 +862,12 @@ pub async fn poll_repo(
         .collect();
     let ctx = Ctx::new(repo, selves.clone(), opts, mine);
 
+    let (prev_ci_seen, prev_ci_ready) = prev
+        .as_ref()
+        .map(|p| (p.ci_seen.clone(), p.ci_ready))
+        .unwrap_or_default();
+    let (ci_records, ci_seen, ci_ready) = poll_ci(feed, &ctx, &pulls, &prev_ci_seen, prev_ci_ready).await?;
+
     let max_of = |it: &mut dyn Iterator<Item = u64>| it.max().unwrap_or(0);
     let seen_issue = max_of(&mut issues.iter().map(|i| i.number));
     let seen_pr = max_of(&mut pulls.iter().map(|p| p.number));
@@ -706,6 +905,8 @@ pub async fn poll_repo(
                 last_event_id: seen_event,
                 last_check_at,
                 heads,
+                ci_seen,
+                ci_ready,
             },
             problem: None,
         });
@@ -859,6 +1060,8 @@ pub async fn poll_repo(
         }
     }
 
+    records.extend(ci_records);
+
     // Stable: ties keep the table's order.
     records.sort_by_key(|r| epoch(&r.ts));
     tag_claimed(&mut records, claimed);
@@ -873,6 +1076,8 @@ pub async fn poll_repo(
             last_event_id: prev.last_event_id.max(seen_event),
             last_check_at,
             heads,
+            ci_seen,
+            ci_ready,
         },
         problem: None,
     })

@@ -51,6 +51,8 @@ fn state() -> GithubState {
         last_event_id: 100,
         last_check_at: LAST_CHECK.into(),
         heads: Default::default(),
+        ci_seen: Default::default(),
+        ci_ready: false,
     }
 }
 
@@ -148,10 +150,14 @@ fn first_contact_sets_watermarks_and_emits_nothing() {
             last_event_id: 77,
             last_check_at: "2026-11-18T11:59:00Z".into(),
             heads: Default::default(),
+            ci_seen: Default::default(),
+            ci_ready: false,
         }
     );
     assert!(f.calls().iter().all(|c| !c.contains("/reviews")));
-    assert_eq!(f.calls().len(), 5);
+    // Five activity lists, then the repository (404 here: CI stays unread and the poll
+    // still succeeds). Workflow runs are not asked for when the repository cannot be read.
+    assert_eq!(f.calls().len(), 6);
 }
 
 #[test]
