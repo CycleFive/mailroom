@@ -3,8 +3,12 @@
 //! Each source already learns the broker's own identity (`GET /identity`). An agent may
 //! also act as other GitHub or Discord accounts; those are listed on the agent and
 //! resolved here together with the broker identity, so routing and `skip_self` treat
-//! any of them as the same agent. Matching prefers the platform user ID and falls
-//! back to the login, so a renamed account still matches when its ID is listed.
+//! any of them as the same agent.
+//!
+//! The GitHub broker's `id` is the GitHub App ID, not the bot's user ID, so GitHub
+//! takes only the broker login. The Discord broker's `id` is the bot user ID, so
+//! Discord takes only that ID. Configured extra IDs and logins are added on both
+//! platforms. Matching prefers a listed user ID and falls back to a listed login.
 
 use std::collections::BTreeSet;
 
@@ -44,27 +48,31 @@ pub struct Selves {
 }
 
 impl Selves {
-    /// GitHub accounts: the broker bot, plus `extra.github`.
+    /// GitHub accounts: the broker bot login, plus `extra.github`.
+    /// The broker `id` is the App ID and is not a user ID.
     pub fn github(me: &Identity, extra: &Identities) -> Self {
-        Self::of(me, &extra.github)
+        let mut selves = Self::default();
+        selves.add_login(&me.login);
+        selves.add_extra(&extra.github);
+        selves
     }
 
-    /// Discord accounts: the broker bot, plus `extra.discord`.
+    /// Discord accounts: the broker bot user ID, plus `extra.discord`.
+    /// The broker username is not used: master matched Discord by ID only.
     pub fn discord(me: &Identity, extra: &Identities) -> Self {
-        Self::of(me, &extra.discord)
-    }
-
-    fn of(me: &Identity, extra: &PlatformIdentities) -> Self {
         let mut selves = Self::default();
         selves.add_id(&me.id);
-        selves.add_login(&me.login);
+        selves.add_extra(&extra.discord);
+        selves
+    }
+
+    fn add_extra(&mut self, extra: &PlatformIdentities) {
         for id in &extra.ids {
-            selves.add_id(id);
+            self.add_id(id);
         }
         for login in &extra.logins {
-            selves.add_login(login);
+            self.add_login(login);
         }
-        selves
     }
 
     fn add_id(&mut self, id: &str) {

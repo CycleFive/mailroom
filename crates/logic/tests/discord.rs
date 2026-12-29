@@ -499,6 +499,17 @@ fn discord_records_carry_the_actor_id() {
     assert_eq!(p.records[0].actor_id, "1");
 }
 
+#[test]
+fn a_stranger_with_the_bots_username_and_another_id_is_not_self() {
+    // Master matched Discord by ID only. A different account that happens to use the
+    // bot's username must still be mailed.
+    let m = r#"[{"id":"30","type":0,"timestamp":"t","content":"hi","author":{"id":"99","username":"bot","global_name":null},"mentions":[],"attachments":[],"embeds":[]}]"#;
+    let f = feed_with(m);
+    let p = poll(&f, &opts(true, true), Some(state(10)));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].actor_id, "99");
+}
+
 fn with_reaction_json(reaction: &str) -> String {
     format!(
         r#"[{{"id":"30","type":0,"timestamp":"t","content":"x","author":{{"id":"1","username":"u"}},"reactions":[{reaction}]}}]"#

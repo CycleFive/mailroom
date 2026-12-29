@@ -1080,3 +1080,39 @@ fn github_records_carry_the_actor_id() {
     assert_eq!(p.records[0].actor, "alice");
     assert_eq!(p.records[0].actor_id, "42");
 }
+
+#[test]
+fn a_stranger_whose_user_id_equals_the_github_app_id_is_not_self() {
+    // me().id is the broker App ID ("9"), not a user ID. A stranger with that user ID
+    // must still be mailed.
+    let f = feed();
+    f.on(
+        ISSUES,
+        &list(&[issue(7, "alice", "").replace(
+            r#""user":{"login":"alice"}"#,
+            r#""user":{"id":9,"login":"alice"}"#,
+        )]),
+    );
+    let p = poll(&f, Some(state()));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].actor, "alice");
+    assert_eq!(p.records[0].actor_id, "9");
+}
+
+#[test]
+fn a_review_request_for_an_extra_github_account_is_routed() {
+    let f = feed();
+    f.on(
+        PULLS,
+        &list(&[pull(
+            8,
+            "alice",
+            "2026-11-18T09:00:00Z",
+            r#","requested_reviewers":[{"id":351039827,"login":"renamed-agent"}]"#,
+        )]),
+    );
+    let p = poll_as(&f, &extra_selves(), Some(state()));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].kind, Kind::Pr);
+    assert_eq!(tags(&p.records[0]), ["routed:review"]);
+}

@@ -249,13 +249,18 @@ second Discord account. List those on the agent:
 }
 ```
 
-The broker identity is always included; `identities` is additive. GitHub IDs are 1-20 ASCII
-digits; Discord IDs are 5-25 ASCII digits. GitHub logins are `name` or `name[bot]`; Discord
-logins are usernames. Matching prefers the platform user ID and falls back to the login
-(GitHub logins in any case), so a rename still matches when the ID is listed. Those accounts
-are the agent for `skip_self`, `mine`, `routed:mention`, `routed:reply`, `routed:assigned`
-and `routed:review`. A GitHub mention of any listed login, or of a `[bot]` login's slug,
-is `routed:mention`.
+The broker identity is always included; `identities` is additive. The GitHub broker's
+`id` is the GitHub App ID, not a user ID, so GitHub takes the broker login only. The
+Discord broker's `id` is the bot user ID, so Discord takes that ID only. GitHub IDs are
+1-20 ASCII digits; Discord IDs are 5-25 ASCII digits. GitHub logins are `name` or
+`name[bot]`; Discord logins are usernames. Matching prefers a listed platform user ID
+and falls back to a listed login (GitHub logins in any case), so a rename still matches
+when the ID is listed. Those accounts are the agent for `skip_self`, `mine`,
+`routed:assigned` and `routed:review`. A GitHub mention of any listed login, or of a
+`[bot]` login's slug, is `routed:mention`. Discord mentions and replies match by user
+ID only: a mention payload names IDs, not usernames, so list the Discord ID for
+`routed:mention` and `routed:reply`. `discord.logins` still count for `skip_self` when
+the message or reaction carries that username.
 
 Without `identities`, behaviour is unchanged: GitHub uses the broker bot login, Discord
 the broker bot user ID.
