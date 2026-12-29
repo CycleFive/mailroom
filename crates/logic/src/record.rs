@@ -22,6 +22,8 @@ pub enum Kind {
     ReviewComment,
     Review,
     Event,
+    /// A failed workflow run on the default branch or on a pull request the agent authored.
+    Ci,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
