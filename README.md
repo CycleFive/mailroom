@@ -520,8 +520,11 @@ or a red pull request the agent authored can wake the agent and show up in `read
 A record of kind `ci` is written when a completed run concludes `failure`, `timed_out` or
 `startup_failure` and either:
 
-- the run's `head_branch` is the repository's default branch: tag `ci:master-failure`
-  (the tag keeps that name even when the branch is `main` or something else);
+- the run's `head_branch` is the repository's default branch, `head_repository.full_name`
+  is the polled repository (any case), and the event is not `pull_request` or
+  `pull_request_target`: tag `ci:master-failure` (the tag keeps that name even when the
+  branch is `main` or something else). A missing `head_repository` is not treated as
+  default. A fork pull request whose branch is named like the default is not a red master;
 - or the run belongs to a pull request the agent authored, by the identity model in
   Who the agent is: tag `ci:failure`.
 
@@ -569,9 +572,12 @@ webhook.
   between two polls; the unique `id` absorbs the overlap.
 - **CI failures.** Each repo poll also reads the repository (`default_branch`) and the latest
   50 workflow runs. A completed run whose conclusion is `failure`, `timed_out` or
-  `startup_failure` becomes a `ci` record when it is on the default branch, or when it
+  `startup_failure` becomes a `ci` record when it is on the default branch of the polled
+  repository (`head_repository` matches, and the event is not a pull request), or when it
   belongs to a pull request the agent authored (the broker bot or any login or ID in
   `identities.github`). Other people's pull requests and other branches are ignored.
+  Null `name`, `head_branch`, `status` or `pull_requests` on a run are treated as empty
+  and do not fail the poll.
   The record carries the repo, ref, workflow name, run URL and head SHA. Default-branch
   failures are tagged `ci:master-failure` even when the branch is not named `master`;
   owned-PR failures are tagged `ci:failure`. Dedup is per workflow and head SHA, so a

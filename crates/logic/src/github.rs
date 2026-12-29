@@ -76,6 +76,20 @@ pub(crate) struct User {
     pub(crate) login: String,
 }
 
+/// A JSON string, or empty when the field is missing or null.
+fn null_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A JSON array, or empty when the field is missing or null.
+fn null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// GitHub IDs arrive as numbers; Discord-style strings are accepted too.
 fn id_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     #[derive(Deserialize)]
@@ -145,15 +159,18 @@ struct WorkflowRuns {
 
 #[derive(Deserialize)]
 struct WorkflowRun {
-    #[serde(default)]
+    /// GitHub marks these nullable; a null must not fail the whole repo poll.
+    #[serde(default, deserialize_with = "null_string")]
     name: String,
     #[serde(default)]
     workflow_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     head_branch: String,
     #[serde(default)]
     head_sha: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
+    event: String,
+    #[serde(default, deserialize_with = "null_string")]
     status: String,
     #[serde(default)]
     conclusion: Option<String>,
@@ -164,7 +181,17 @@ struct WorkflowRun {
     #[serde(default)]
     actor: Option<User>,
     #[serde(default)]
+    head_repository: Option<RunHeadRepo>,
+    #[serde(default, deserialize_with = "null_vec")]
     pull_requests: Vec<RunPull>,
+}
+
+/// The repository a workflow run's head commit belongs to. Absent or another repo
+/// means the run is not a default-branch failure of the polled repository.
+#[derive(Deserialize)]
+struct RunHeadRepo {
+    #[serde(default, deserialize_with = "null_string")]
+    full_name: String,
 }
 
 #[derive(Deserialize)]
@@ -606,12 +633,28 @@ fn owned_pr_for_run(run: &WorkflowRun, owned: &[&Item]) -> Option<u64> {
     None
 }
 
+/// Whether this run is a failure of the polled repository's default branch.
+/// A pull-request run's `head_branch` is the branch in the head repository, so a
+/// fork whose branch is named like the default must not count. `head_repository`
+/// must name the polled repo; a missing one is not default.
+fn on_default_branch(run: &WorkflowRun, repo: &str, default_branch: &str) -> bool {
+    if default_branch.is_empty() || run.head_branch != default_branch {
+        return false;
+    }
+    if matches!(run.event.as_str(), "pull_request" | "pull_request_target") {
+        return false;
+    }
+    run.head_repository
+        .as_ref()
+        .is_some_and(|h| !h.full_name.is_empty() && h.full_name.eq_ignore_ascii_case(repo))
+}
+
 fn ci_record(ctx: &Ctx<'_>, run: &WorkflowRun, default_branch: &str, owned: &[&Item]) -> Option<NewRecord> {
     if !run_failed(run) {
         return None;
     }
     let owned_number = owned_pr_for_run(run, owned);
-    let on_default = !default_branch.is_empty() && run.head_branch == default_branch;
+    let on_default = on_default_branch(run, ctx.repo, default_branch);
     let (tag, reference) = if on_default {
         (CI_MASTER_FAILURE, format!("{}@{}", ctx.repo, default_branch))
     } else {

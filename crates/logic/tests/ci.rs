@@ -91,7 +91,7 @@ fn pull(n: u64, login: &str, sha: &str) -> String {
 
 fn run(workflow_id: u64, name: &str, branch: &str, sha: &str, conclusion: &str, extra: &str) -> String {
     format!(
-        r#"{{"id":{workflow_id}0,"name":"{name}","workflow_id":{workflow_id},"head_branch":"{branch}","head_sha":"{sha}","status":"completed","conclusion":"{conclusion}","html_url":"https://github.com/CycleFive/kharon/actions/runs/{workflow_id}0","updated_at":"2026-11-18T11:30:00Z","actor":{{"id":1,"login":"alice"}}{extra}}}"#
+        r#"{{"id":{workflow_id}0,"name":"{name}","workflow_id":{workflow_id},"head_branch":"{branch}","head_sha":"{sha}","event":"push","status":"completed","conclusion":"{conclusion}","html_url":"https://github.com/CycleFive/kharon/actions/runs/{workflow_id}0","updated_at":"2026-11-18T11:30:00Z","actor":{{"id":1,"login":"alice"}},"head_repository":{{"full_name":"{R}"}}{extra}}}"#
     )
 }
 
@@ -271,6 +271,105 @@ fn a_failure_on_an_unrelated_branch_is_ignored() {
     f.on(RUNS, &runs(&[run(11, "CI", "experiment", SHA_A, "failure", "")]));
     let p = poll(&f, Some(ready_state()));
     assert!(ci_records(&p).is_empty());
+}
+
+#[test]
+fn a_fork_pull_request_from_a_branch_named_like_the_default_is_not_master() {
+    let f = feed();
+    f.on(
+        RUNS,
+        &runs(&[run(
+            11,
+            "CI",
+            "master",
+            SHA_A,
+            "failure",
+            r#","pull_requests":[{"number":9}]"#,
+        )
+        .replace(r#""event":"push""#, r#""event":"pull_request""#)
+        .replace(
+            r#""head_repository":{"full_name":"CycleFive/kharon"}"#,
+            r#""head_repository":{"full_name":"stranger/kharon"}"#,
+        )]),
+    );
+    let p = poll(&f, Some(ready_state()));
+    assert!(ci_records(&p).is_empty(), "{:?}", ci_records(&p));
+}
+
+#[test]
+fn an_owned_fork_pull_request_from_master_is_still_ci_failure() {
+    let f = feed();
+    f.on(PULLS, &format!("[{}]", pull(4, "claudeduet[bot]", SHA_A)));
+    f.on(
+        RUNS,
+        &runs(&[run(
+            11,
+            "CI",
+            "master",
+            SHA_A,
+            "failure",
+            r#","pull_requests":[{"number":4}]"#,
+        )
+        .replace(r#""event":"push""#, r#""event":"pull_request""#)
+        .replace(
+            r#""head_repository":{"full_name":"CycleFive/kharon"}"#,
+            r#""head_repository":{"full_name":"stranger/kharon"}"#,
+        )]),
+    );
+    let mut st = ready_state();
+    st.last_pr_number = 4;
+    let p = poll(&f, Some(st));
+    let recs = ci_records(&p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(tags(recs[0]), [CI_FAILURE]);
+    assert_eq!(recs[0].reference, format!("{R}#4"));
+}
+
+#[test]
+fn a_default_branch_run_without_head_repository_is_not_master() {
+    let f = feed();
+    f.on(
+        RUNS,
+        &runs(&[run(11, "CI", "master", SHA_A, "failure", "")
+            .replace(r#","head_repository":{"full_name":"CycleFive/kharon"}"#, "")]),
+    );
+    let p = poll(&f, Some(ready_state()));
+    assert!(ci_records(&p).is_empty());
+}
+
+#[test]
+fn head_repository_matches_the_polled_repo_in_any_case() {
+    let f = feed();
+    f.on(
+        RUNS,
+        &runs(&[
+            run(11, "CI", "master", SHA_A, "failure", "").replace("CycleFive/kharon", "cyclefive/kharon")
+        ]),
+    );
+    let p = poll(&f, Some(ready_state()));
+    assert_eq!(tags(ci_records(&p)[0]), [CI_MASTER_FAILURE]);
+}
+
+#[test]
+fn null_workflow_run_fields_do_not_fail_the_poll() {
+    let f = feed();
+    f.on(
+        ISSUES,
+        r#"[{"number":7,"title":"Issue 7","body":"b","html_url":"https://gh/i/7","created_at":"2026-11-18T11:00:00Z","updated_at":"2026-11-18T11:00:00Z","user":{"login":"alice"},"author_association":"MEMBER","state":"open"}]"#,
+    );
+    f.on(
+        RUNS,
+        r#"{"total_count":2,"workflow_runs":[
+            {"id":1,"name":null,"workflow_id":11,"head_branch":null,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event":"push","status":null,"conclusion":"success","html_url":"https://gh/r/1","updated_at":"2026-11-18T11:30:00Z","pull_requests":null,"head_repository":{"full_name":"CycleFive/kharon"}},
+            {"id":2,"name":"CI","workflow_id":12,"head_branch":"master","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"push","status":"completed","conclusion":"failure","html_url":"https://github.com/CycleFive/kharon/actions/runs/120","updated_at":"2026-11-18T11:30:00Z","actor":{"id":1,"login":"alice"},"pull_requests":[],"head_repository":{"full_name":"CycleFive/kharon"}}
+        ]}"#,
+    );
+    let p = poll(&f, Some(ready_state()));
+    assert!(p.records.iter().any(|r| r.kind == Kind::Issue));
+    let recs = ci_records(&p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(tags(recs[0]), [CI_MASTER_FAILURE]);
+    assert!(recs[0].body.contains(SHA_B));
 }
 
 #[test]
