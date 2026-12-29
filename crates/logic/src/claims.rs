@@ -7,11 +7,12 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GithubSource, LabelRouting};
-use crate::feed::{get_json, FeedClient, FeedError, Identity, Poll, PollError, Problem};
+use crate::feed::{get_json, FeedClient, FeedError, Poll, PollError, Problem};
 use crate::github::{
     event_record, gap_record, head_record, issue_comment_record, review_comment_record, review_record,
     Comment, Ctx, Event, Head, Label, Review, User,
 };
+use crate::identity::Selves;
 use crate::record::{truncate, Kind, NewRecord, Src};
 use crate::time::{epoch, iso};
 
@@ -259,6 +260,7 @@ fn item_gap(repo: &str, n: u64, list: &str, title: String, stamp: &str, now_epoc
         id: format!("gh:gap:{list}:{repo}#{n}:{stamp}"),
         ts: iso(now_epoch),
         actor: String::new(),
+        actor_id: String::new(),
         reference: format!("{repo}#{n}"),
         title,
         body: format!(
@@ -283,6 +285,7 @@ fn closing_note(repo: &str, number: &str, key: &str, claim: &Claim, why: &str, n
         },
         ts: iso(now_epoch),
         actor: String::new(),
+        actor_id: String::new(),
         reference: key.to_string(),
         title: format!("released: {why}"),
         body: claim.title.clone(),
@@ -315,6 +318,7 @@ impl ClaimsState {
             id: format!("gh:{repo}:failed:{number}:{}", f.since),
             ts: iso(now_epoch),
             actor: String::new(),
+            actor_id: String::new(),
             reference: key.to_string(),
             title: format!("failed: could not be read {} polls in a row", f.polls),
             body: format!(
@@ -397,7 +401,7 @@ impl Round {
 /// One poll of a source's labels target. `opts.labels` must be set (else a `PollError`).
 pub async fn poll_claims(
     feed: &impl FeedClient,
-    me: &Identity,
+    selves: &Selves,
     opts: &GithubSource,
     prev: Option<ClaimsState>,
     now_epoch: i64,
@@ -442,6 +446,7 @@ pub async fn poll_claims(
             id: format!("gh:gap:labels:{org}:{now_epoch}"),
             ts: iso(now_epoch),
             actor: String::new(),
+            actor_id: String::new(),
             reference: org.to_string(),
             title: format!("labelled items of {org} may have skipped items"),
             body: format!(
@@ -503,7 +508,7 @@ pub async fn poll_claims(
 
     let mut reader = Reader {
         feed,
-        me,
+        selves,
         opts,
         routing,
         now_epoch,
@@ -576,7 +581,7 @@ pub async fn poll_claims(
 /// Reads one item at a time, remembering whose labels are trusted.
 struct Reader<'a, F> {
     feed: &'a F,
-    me: &'a Identity,
+    selves: &'a Selves,
     opts: &'a GithubSource,
     routing: &'a LabelRouting,
     now_epoch: i64,
@@ -595,7 +600,7 @@ impl<F: FeedClient> Reader<'_, F> {
         records: &mut Vec<NewRecord>,
     ) -> Result<Option<Claim>, FeedError> {
         let (repo, item, n, now_epoch) = (c.repo, c.item, c.item.number, self.now_epoch);
-        let (feed, me, opts, routing) = (self.feed, self.me, self.opts, self.routing);
+        let (feed, selves, opts, routing) = (self.feed, self.selves, self.opts, self.routing);
         let (assigned, review) = (routing.assigned(), routing.review());
         let (evs, cut) = paged::<Event>(feed, &format!("/repos/{repo}/issues/{n}/events"), &[]).await?;
         if cut {
@@ -669,12 +674,11 @@ impl<F: FeedClient> Reader<'_, F> {
             return Ok(None);
         }
 
-        let bot = me.login.as_str();
         let ctx = Ctx::new(
             repo,
-            me,
+            selves.clone(),
             opts,
-            if item.user.login == bot {
+            if selves.is_user(&item.user.id, &item.user.login) {
                 vec![n]
             } else {
                 Vec::new()
@@ -689,6 +693,7 @@ impl<F: FeedClient> Reader<'_, F> {
                 continue;
             }
             let actor = e.actor_login();
+            let actor_user = e.actor_user();
             let slot = (repo.to_string(), actor.to_string());
             let ok = match self.trust.get(&slot) {
                 Some(ok) => *ok,
@@ -720,11 +725,11 @@ impl<F: FeedClient> Reader<'_, F> {
             if ok {
                 trusted_at.push(ts);
             }
-            if ctx.skips(actor) {
+            if ctx.skips_user(&actor_user) {
                 continue;
             }
             let shown = e.label.as_ref().map_or("", |l| l.name.as_str());
-            let mut r = ctx.record(Kind::Event, id, ts, actor, n);
+            let mut r = ctx.record(Kind::Event, id, ts, actor, e.actor_id(), n);
             r.title = format!("labeled {shown}");
             r.body = item.title.clone();
             r.url = item.html_url.clone();
@@ -786,11 +791,11 @@ impl<F: FeedClient> Reader<'_, F> {
                 if own_label
                     || reopens_used.contains(&e.id)
                     || e.id == behind_reopen
-                    || ctx.skips(e.actor_login())
+                    || ctx.skips_user(&e.actor_user())
                 {
                     continue;
                 }
-                if let Some(r) = event_record(&ctx, e, n, &item.html_url, &item.user.login) {
+                if let Some(r) = event_record(&ctx, e, n, &item.html_url, &item.user) {
                     records.push(claimed(r));
                 }
             }
@@ -812,7 +817,7 @@ impl<F: FeedClient> Reader<'_, F> {
             }
             for cm in comments
                 .iter()
-                .filter(|cm| at_or_after(&cm.created_at, &since) && !ctx.skips(&cm.user.login))
+                .filter(|cm| at_or_after(&cm.created_at, &since) && !ctx.skips_user(&cm.user))
             {
                 records.push(claimed(issue_comment_record(&ctx, cm, n)));
             }
@@ -848,7 +853,7 @@ impl<F: FeedClient> Reader<'_, F> {
                 }
                 for cm in rcs
                     .iter()
-                    .filter(|cm| at_or_after(&cm.created_at, &since) && !ctx.skips(&cm.user.login))
+                    .filter(|cm| at_or_after(&cm.created_at, &since) && !ctx.skips_user(&cm.user))
                 {
                     records.push(claimed(review_comment_record(&ctx, cm, n)));
                 }
@@ -861,8 +866,8 @@ impl<F: FeedClient> Reader<'_, F> {
                     let Some(submitted) = v.submitted_at.as_deref() else {
                         continue;
                     };
-                    if at_or_after(submitted, &since) && !ctx.skips(&v.user.login) {
-                        records.push(claimed(review_record(&ctx, v, submitted, n, &item.user.login)));
+                    if at_or_after(submitted, &since) && !ctx.skips_user(&v.user) {
+                        records.push(claimed(review_record(&ctx, v, submitted, n, &item.user)));
                     }
                 }
             }

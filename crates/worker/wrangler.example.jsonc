@@ -34,6 +34,12 @@
         "claude": {
           // Service binding of the Discord broker that signs this agent's users in (required).
           "signin": "DISCORD_CLAUDE",
+          // Optional. Other GitHub and Discord accounts that count as this agent, besides
+          // each source's broker identity. IDs are preferred; logins are the fallback.
+          // "identities": {
+          //   "github": { "ids": ["123456789"], "logins": ["your-agent-user"] },
+          //   "discord": { "ids": ["111111111111111111"] }
+          // },
           "sources": [
             {
               "type": "discord",
@@ -46,7 +52,8 @@
               "keep": "tagged",
               "rules": [
                 { "when": { "body_contains": ["urgent"] }, "then": { "tag": "urgent" } },
-                { "when": { "actor": ["some-noisy-bot"] }, "then": "drop" }
+                { "when": { "actor": ["some-noisy-bot"] }, "then": "drop" },
+                { "when": { "actor_id": ["111111111111111111"] }, "then": { "tag": "from:owner" } }
               ]
             },
             {

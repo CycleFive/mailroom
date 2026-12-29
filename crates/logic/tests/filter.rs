@@ -9,6 +9,7 @@ fn rec(kind: Kind, actor: &str, body: &str, tags: &[&str]) -> NewRecord {
         id: "1".into(),
         ts: "2026-01-01T00:00:00Z".into(),
         actor: actor.into(),
+        actor_id: String::new(),
         reference: "chan".into(),
         title: String::new(),
         body: body.into(),
@@ -169,4 +170,41 @@ fn a_rule_gives_untrusted_text_no_tag_that_addresses_the_agent() {
     ];
     let out = apply(vec![r], &rules, Keep::Tagged);
     assert_eq!(out[0].tags, ["untrusted-author", "topic"]);
+}
+
+#[test]
+fn actor_id_matches_the_platform_user_id_not_the_display_name() {
+    let mut from_lothrop = rec(Kind::Message, "someone-else", "hi", &[]);
+    from_lothrop.actor_id = "111111111111111111".into();
+    let mut impostor = rec(Kind::Message, "lothrop", "hi", &[]);
+    impostor.actor_id = "222222222222222222".into();
+    let rules = [tag_rule(
+        When {
+            actor_id: vec!["111111111111111111".into()],
+            ..When::default()
+        },
+        "from:lothrop",
+    )];
+    let out = apply(vec![from_lothrop, impostor], &rules, Keep::All);
+    assert_eq!(out[0].tags, ["from:lothrop"]);
+    assert!(out[1].tags.is_empty());
+}
+
+#[test]
+fn actor_id_not_drops_by_platform_user_id() {
+    let mut keep = rec(Kind::Reaction, "Nyx", "", &[]);
+    keep.actor_id = "1".into();
+    let mut drop = rec(Kind::Reaction, "Nyx", "", &[]);
+    drop.actor_id = "2".into();
+    let rules = [Rule {
+        when: When {
+            kind: vec![Kind::Reaction],
+            actor_id_not: vec!["1".into()],
+            ..When::default()
+        },
+        then: Then::Drop,
+    }];
+    let out = apply(vec![keep, drop], &rules, Keep::All);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].actor_id, "1");
 }

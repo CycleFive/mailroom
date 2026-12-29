@@ -7,6 +7,9 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::identity::{
+    is_discord_id, is_discord_login, is_github_id, is_github_login, Identities, PlatformIdentities,
+};
 use crate::record::{Kind, Src};
 
 const MIN_EVERY_SECS: u32 = 60;
@@ -25,6 +28,10 @@ pub struct AgentConfig {
     /// The service binding of the Discord broker that signs this agent's users in.
     pub signin: String,
     pub sources: Vec<SourceConfig>,
+    /// Other GitHub and Discord accounts that count as this agent, besides each source's
+    /// broker identity. Used for `skip_self`, `mine`, mentions, replies, assignment and review.
+    #[serde(default)]
+    pub identities: Identities,
     /// Opt-in wake webhook. Absent, or present with its Worker secrets unbound: no pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakeConfig>,
@@ -195,6 +202,9 @@ pub struct When {
     pub kind: Vec<Kind>,
     pub actor: Vec<String>,
     pub actor_not: Vec<String>,
+    /// Platform user IDs. Matches `record.actor_id` exactly.
+    pub actor_id: Vec<String>,
+    pub actor_id_not: Vec<String>,
     #[serde(rename = "ref")]
     pub reference: Vec<String>,
     pub tag: Vec<String>,
@@ -277,6 +287,7 @@ impl Config {
                     agent.signin
                 )));
             }
+            validate_identities(name, &agent.identities)?;
             if let Some(wake) = &agent.wake {
                 validate_wake(name, wake)?;
             }
@@ -302,6 +313,51 @@ fn is_binding_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn validate_identities(agent: &str, identities: &Identities) -> Result<(), ConfigError> {
+    validate_platform(agent, "github", &identities.github, is_github_id, is_github_login)?;
+    validate_platform(
+        agent,
+        "discord",
+        &identities.discord,
+        is_discord_id,
+        is_discord_login,
+    )?;
+    Ok(())
+}
+
+fn validate_platform(
+    agent: &str,
+    platform: &str,
+    ids: &PlatformIdentities,
+    id_ok: fn(&str) -> bool,
+    login_ok: fn(&str) -> bool,
+) -> Result<(), ConfigError> {
+    let fail = |field: &str, msg: String| {
+        Err(ConfigError(format!(
+            "agent {agent:?}: identities.{platform}.{field}: {msg}"
+        )))
+    };
+    let mut seen_ids = BTreeSet::new();
+    for id in &ids.ids {
+        if !id_ok(id) {
+            return fail("ids", format!("{id:?} is not a valid {platform} user ID"));
+        }
+        if !seen_ids.insert(id) {
+            return fail("ids", format!("duplicate {id:?}"));
+        }
+    }
+    let mut seen_logins = BTreeSet::new();
+    for login in &ids.logins {
+        if !login_ok(login) {
+            return fail("logins", format!("{login:?} is not a valid {platform} login"));
+        }
+        if !seen_logins.insert(login.to_ascii_lowercase()) {
+            return fail("logins", format!("duplicate {login:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_wake(agent: &str, wake: &WakeConfig) -> Result<(), ConfigError> {

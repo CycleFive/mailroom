@@ -4,6 +4,7 @@ use mailroom_logic::config::{GithubSource, Keep, WakeConfig};
 use mailroom_logic::feed::{Identity, Poll, PollError};
 use mailroom_logic::filter::apply;
 use mailroom_logic::github::{poll_repo, GithubState};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::record::{Kind, NewRecord};
 use mailroom_logic::time::epoch;
 use mailroom_logic::wake::{wakeable, Head};
@@ -27,6 +28,10 @@ fn me() -> Identity {
         login: "claudeduet[bot]".into(),
         name: "Claude Duet".into(),
     }
+}
+
+fn selves() -> Selves {
+    Selves::github(&me(), &Identities::default())
 }
 
 fn opts(review_label: Option<&str>, skip_self: bool) -> GithubSource {
@@ -63,7 +68,7 @@ fn try_poll(
     o: &GithubSource,
     prev: Option<GithubState>,
 ) -> Result<Poll<GithubState>, PollError> {
-    block_on(poll_repo(f, &me(), R, o, prev, epoch(NOW).unwrap(), &[]))
+    block_on(poll_repo(f, &selves(), R, o, prev, epoch(NOW).unwrap(), &[]))
 }
 
 fn poll(f: &FakeFeed, prev: Option<GithubState>) -> Poll<GithubState> {
@@ -699,7 +704,7 @@ fn mixed_issue_list_above_both_watermarks_is_an_issues_gap() {
 fn poll_claimed(f: &FakeFeed, claimed: &[u64]) -> Poll<GithubState> {
     block_on(poll_repo(
         f,
-        &me(),
+        &selves(),
         R,
         &opts(Some("review:claude"), true),
         Some(state()),
@@ -793,7 +798,7 @@ fn new_issues_and_pull_requests_are_not_tagged_claimed() {
     f.on(ISSUES, &list(&[issue(4, "alice", "")]));
     let p = block_on(poll_repo(
         &f,
-        &me(),
+        &selves(),
         R,
         &opts(Some("review:claude"), true),
         Some(st),
@@ -965,4 +970,149 @@ fn an_untrusted_mention_does_not_wake() {
     };
     assert_eq!(wakeable(&heads("MEMBER"), &wake).len(), 5);
     assert!(wakeable(&heads("NONE"), &wake).is_empty());
+}
+
+fn extra_selves() -> Selves {
+    let extra: Identities =
+        serde_json::from_str(r#"{"github":{"ids":["351039827"],"logins":["cycle-five-agent"]}}"#).unwrap();
+    Selves::github(&me(), &extra)
+}
+
+fn poll_as(f: &FakeFeed, selves: &Selves, prev: Option<GithubState>) -> Poll<GithubState> {
+    block_on(poll_repo(
+        f,
+        selves,
+        R,
+        &opts(Some("review:claude"), true),
+        prev,
+        epoch(NOW).unwrap(),
+        &[],
+    ))
+    .unwrap()
+}
+
+#[test]
+fn an_extra_github_login_is_the_agent_for_skip_self_mine_and_routing() {
+    let f = feed();
+    f.on(
+        ISSUES,
+        &list(&[issue(
+            7,
+            "alice",
+            r#","assignees":[{"login":"cycle-five-agent"}]"#,
+        )]),
+    );
+    f.on(
+        PULLS,
+        &list(&[pull(
+            8,
+            "cycle-five-agent",
+            "2026-11-18T09:00:00Z",
+            r#","requested_reviewers":[{"id":351039827,"login":"renamed-agent"}]"#,
+        )]),
+    );
+    f.on(
+        ICOMMENTS,
+        &list(&[icomment(
+            101,
+            "cycle-five-agent",
+            "working",
+            8,
+            "2026-11-18T11:00:00Z",
+        )]),
+    );
+    let p = poll_as(&f, &extra_selves(), Some(state()));
+    // The extra login's own comment is skipped; the issue assigned to it is routed;
+    // the pull request it authored is skipped as self, so the review request is not a new PR record.
+    assert!(
+        p.records.iter().all(|r| r.actor != "cycle-five-agent"),
+        "{:?}",
+        p.records.iter().map(|r| (&r.id, &r.actor)).collect::<Vec<_>>()
+    );
+    let issue = p.records.iter().find(|r| r.kind == Kind::Issue).unwrap();
+    assert_eq!(tags(issue), ["routed:assigned"]);
+}
+
+#[test]
+fn a_comment_on_an_item_authored_by_an_extra_login_is_mine() {
+    let f = feed();
+    f.on(
+        PULLS,
+        &list(&[pull(4, "cycle-five-agent", "2026-11-18T09:00:00Z", "")]),
+    );
+    f.on(
+        ICOMMENTS,
+        &list(&[icomment(101, "alice", "please look", 4, "2026-11-18T11:00:00Z")]),
+    );
+    let p = poll_as(&f, &extra_selves(), Some(state()));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(tags(&p.records[0]), ["mine"]);
+}
+
+#[test]
+fn a_mention_of_an_extra_github_login_is_routed() {
+    let f = feed();
+    f.on(
+        ICOMMENTS,
+        &list(&[icomment(
+            101,
+            "alice",
+            "@cycle-five-agent look",
+            3,
+            "2026-11-18T11:00:00Z",
+        )]),
+    );
+    let p = poll_as(&f, &extra_selves(), Some(state()));
+    assert_eq!(tags(&p.records[0]), ["routed:mention"]);
+}
+
+#[test]
+fn github_records_carry_the_actor_id() {
+    let f = feed();
+    f.on(
+        ISSUES,
+        &list(&[issue(7, "alice", "").replace(
+            r#""user":{"login":"alice"}"#,
+            r#""user":{"id":42,"login":"alice"}"#,
+        )]),
+    );
+    let p = poll(&f, Some(state()));
+    assert_eq!(p.records[0].actor, "alice");
+    assert_eq!(p.records[0].actor_id, "42");
+}
+
+#[test]
+fn a_stranger_whose_user_id_equals_the_github_app_id_is_not_self() {
+    // me().id is the broker App ID ("9"), not a user ID. A stranger with that user ID
+    // must still be mailed.
+    let f = feed();
+    f.on(
+        ISSUES,
+        &list(&[issue(7, "alice", "").replace(
+            r#""user":{"login":"alice"}"#,
+            r#""user":{"id":9,"login":"alice"}"#,
+        )]),
+    );
+    let p = poll(&f, Some(state()));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].actor, "alice");
+    assert_eq!(p.records[0].actor_id, "9");
+}
+
+#[test]
+fn a_review_request_for_an_extra_github_account_is_routed() {
+    let f = feed();
+    f.on(
+        PULLS,
+        &list(&[pull(
+            8,
+            "alice",
+            "2026-11-18T09:00:00Z",
+            r#","requested_reviewers":[{"id":351039827,"login":"renamed-agent"}]"#,
+        )]),
+    );
+    let p = poll_as(&f, &extra_selves(), Some(state()));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].kind, Kind::Pr);
+    assert_eq!(tags(&p.records[0]), ["routed:review"]);
 }

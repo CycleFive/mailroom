@@ -24,6 +24,7 @@ fn canned_record() -> Record {
             id: "gh:1".into(),
             ts: "t".into(),
             actor: "nyx".into(),
+            actor_id: String::new(),
             reference: "a/b#1".into(),
             title: "T".into(),
             body: "B".into(),

@@ -18,8 +18,8 @@ pub fn init(sql: &SqlStorage) -> Result<()> {
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
             ts_ingest TEXT NOT NULL, src TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL,
-            actor TEXT NOT NULL, ref TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
-            url TEXT NOT NULL, tags TEXT NOT NULL
+            actor TEXT NOT NULL, actor_id TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL,
+            title TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL, tags TEXT NOT NULL
         )",
         None,
     )?;
@@ -28,7 +28,20 @@ pub fn init(sql: &SqlStorage) -> Result<()> {
         None,
     )?;
     sql.exec("CREATE INDEX IF NOT EXISTS inbox_ts ON inbox(ts_ingest)", None)?;
+    // Mailboxes created before actor_id: add the column; existing rows keep ''.
+    let cols: Vec<TableColumn> = sql.exec("PRAGMA table_info(inbox)", None)?.to_array()?;
+    if !cols.iter().any(|c| c.name == "actor_id") {
+        sql.exec(
+            "ALTER TABLE inbox ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''",
+            None,
+        )?;
+    }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct TableColumn {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +75,8 @@ struct InboxRow {
     kind: Kind,
     ts: String,
     actor: String,
+    #[serde(default)]
+    actor_id: String,
     #[serde(rename = "ref")]
     reference: String,
     title: String,
@@ -83,6 +98,7 @@ impl InboxRow {
                 id: self.id,
                 ts: self.ts,
                 actor: self.actor,
+                actor_id: self.actor_id,
                 reference: self.reference,
                 title: self.title,
                 body: self.body,
@@ -115,6 +131,7 @@ pub fn append(sql: &SqlStorage, records: &[NewRecord], ts_ingest: &str) -> Resul
             enum_text(&r.kind)?.into(),
             r.ts.as_str().into(),
             r.actor.as_str().into(),
+            r.actor_id.as_str().into(),
             r.reference.as_str().into(),
             r.title.as_str().into(),
             r.body.as_str().into(),
@@ -122,8 +139,8 @@ pub fn append(sql: &SqlStorage, records: &[NewRecord], ts_ingest: &str) -> Resul
             to_json(&r.tags)?.into(),
         ];
         sql.exec(
-            "INSERT OR IGNORE INTO inbox (id, ts_ingest, src, kind, ts, actor, ref, title, body, url, tags)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO inbox (id, ts_ingest, src, kind, ts, actor, actor_id, ref, title, body, url, tags)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             bindings,
         )?;
         let changed: Count = sql.exec("SELECT changes() AS n", None)?.one()?;
@@ -135,7 +152,7 @@ pub fn append(sql: &SqlStorage, records: &[NewRecord], ts_ingest: &str) -> Resul
 /// Records with `seq > after` (any of `tags`, when given), oldest first; `bool` is "more exist".
 pub fn read(sql: &SqlStorage, after: i64, limit: u32, tags: &[String]) -> Result<(Vec<Record>, bool)> {
     let mut query = String::from(
-        "SELECT seq, id, ts_ingest, src, kind, ts, actor, ref, title, body, url, tags FROM inbox WHERE seq > ?",
+        "SELECT seq, id, ts_ingest, src, kind, ts, actor, actor_id, ref, title, body, url, tags FROM inbox WHERE seq > ?",
     );
     let mut bindings: Vec<SqlStorageValue> = vec![after.into()];
     if !tags.is_empty() {

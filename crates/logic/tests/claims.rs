@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use mailroom_logic::claims::{poll_claims, Claim, ClaimsState, LabelEvent};
 use mailroom_logic::config::GithubSource;
 use mailroom_logic::feed::{Identity, Poll, PollError};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::record::{Kind, NewRecord};
 use mailroom_logic::time::epoch;
 use pollster::block_on;
@@ -29,6 +30,10 @@ fn me() -> Identity {
     }
 }
 
+fn selves() -> Selves {
+    Selves::github(&me(), &Identities::default())
+}
+
 fn opts(repos: &[&str], skip_self: bool) -> GithubSource {
     let list = repos
         .iter()
@@ -46,7 +51,7 @@ fn run_with(
     o: &GithubSource,
     prev: Option<ClaimsState>,
 ) -> Result<Poll<ClaimsState>, PollError> {
-    block_on(poll_claims(f, &me(), o, prev, epoch(NOW).unwrap()))
+    block_on(poll_claims(f, &selves(), o, prev, epoch(NOW).unwrap()))
 }
 
 fn run(f: &FakeFeed, prev: Option<ClaimsState>) -> Poll<ClaimsState> {
@@ -1804,4 +1809,27 @@ fn a_missing_repository_url_means_the_same_repository() {
     let p = released(&f);
     assert!(p.records.is_empty());
     assert_eq!(p.state, stored(true));
+}
+
+#[test]
+fn an_extra_github_login_labelling_itself_is_not_mailed_as_assigned() {
+    // The agent labelled the item as cycle-five-agent, not as its broker bot.
+    let extra: Identities =
+        serde_json::from_str(r#"{"github":{"ids":["351039827"],"logins":["cycle-five-agent"]}}"#).unwrap();
+    let selves = Selves::github(&me(), &extra);
+    let f = new_issue_feed("cycle-five-agent");
+    perm(&f, "cycle-five-agent", "write", "write");
+    let o = opts(&[], true);
+    let p = block_on(poll_claims(&f, &selves, &o, None, epoch(NOW).unwrap())).unwrap();
+    assert!(
+        p.records
+            .iter()
+            .all(|r| !r.tags.iter().any(|t| t == "routed:assigned")),
+        "{:?}",
+        p.records
+            .iter()
+            .map(|r| (&r.id, &r.actor, &r.tags))
+            .collect::<Vec<_>>()
+    );
+    assert!(p.state.claims[KEY7].trusted);
 }

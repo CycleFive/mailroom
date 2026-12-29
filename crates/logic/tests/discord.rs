@@ -3,6 +3,7 @@ mod support;
 use mailroom_logic::config::DiscordSource;
 use mailroom_logic::discord::{poll_channel, DiscordState};
 use mailroom_logic::feed::{Identity, Poll};
+use mailroom_logic::identity::{Identities, Selves};
 use mailroom_logic::record::Kind;
 use pollster::block_on;
 use std::collections::BTreeMap;
@@ -19,6 +20,10 @@ fn me() -> Identity {
         login: "bot".into(),
         name: "Bot".into(),
     }
+}
+
+fn selves() -> Selves {
+    Selves::discord(&me(), &Identities::default())
 }
 
 fn opts(reactions: bool, skip_self: bool) -> DiscordSource {
@@ -47,7 +52,7 @@ fn page(msgs: &[String]) -> String {
 }
 
 fn poll(feed: &FakeFeed, o: &DiscordSource, prev: Option<DiscordState>) -> Poll<DiscordState> {
-    block_on(poll_channel(feed, &me(), C, o, prev, NOW)).unwrap()
+    block_on(poll_channel(feed, &selves(), C, o, prev, NOW)).unwrap()
 }
 
 fn feed_with(messages_json: &str) -> FakeFeed {
@@ -394,13 +399,28 @@ fn own_reaction_is_skipped() {
 fn upstream_error_returns_err() {
     let f = FakeFeed::new();
     f.fail(MSGS, 429);
-    assert!(block_on(poll_channel(&f, &me(), C, &opts(true, true), Some(state(1)), NOW)).is_err());
+    assert!(block_on(poll_channel(
+        &f,
+        &selves(),
+        C,
+        &opts(true, true),
+        Some(state(1)),
+        NOW
+    ))
+    .is_err());
 }
 
 #[test]
 fn non_json_body_returns_err() {
     let f = feed_with("<html>");
-    let r = block_on(poll_channel(&f, &me(), C, &opts(true, true), Some(state(1)), NOW));
+    let r = block_on(poll_channel(
+        &f,
+        &selves(),
+        C,
+        &opts(true, true),
+        Some(state(1)),
+        NOW,
+    ));
     assert!(r.is_err());
 }
 
@@ -435,6 +455,59 @@ fn reactors_at_the_fetch_cap_are_not_refetched() {
     assert!(p.records.is_empty());
     assert!(f.calls().iter().all(|c| !c.contains("/reactions/")));
     assert_eq!(p.state.reactions["30"]["✅"].len(), 100);
+}
+
+fn extra_selves() -> Selves {
+    let extra: Identities =
+        serde_json::from_str(r#"{"discord":{"ids":["99"],"logins":["nyx.agent"]}}"#).unwrap();
+    Selves::discord(&me(), &extra)
+}
+
+fn poll_as(feed: &FakeFeed, selves: &Selves, prev: Option<DiscordState>) -> Poll<DiscordState> {
+    block_on(poll_channel(feed, selves, C, &opts(true, true), prev, NOW)).unwrap()
+}
+
+#[test]
+fn an_extra_discord_id_is_skipped_as_self() {
+    let f = feed_with(&page(&[msg("30", "99", "mine"), msg("20", "1", "theirs")]));
+    let p = poll_as(&f, &extra_selves(), Some(state(10)));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].actor_id, "1");
+}
+
+#[test]
+fn a_mention_of_an_extra_discord_id_is_routed() {
+    let m = r#"[{"id":"30","type":0,"timestamp":"t","content":"yo","author":{"id":"1","username":"u","global_name":"Una"},"mentions":[{"id":"99"}]}]"#;
+    let f = feed_with(m);
+    let p = poll_as(&f, &extra_selves(), Some(state(10)));
+    assert_eq!(p.records[0].tags, ["routed:mention"]);
+    assert_eq!(p.records[0].actor_id, "1");
+}
+
+#[test]
+fn a_reply_to_an_extra_discord_id_is_routed() {
+    let m = r#"[{"id":"30","type":19,"timestamp":"t","content":"yo","author":{"id":"1","username":"u"},"mentions":[],"referenced_message":{"author":{"id":"99"}}}]"#;
+    let f = feed_with(m);
+    let p = poll_as(&f, &extra_selves(), Some(state(10)));
+    assert_eq!(p.records[0].tags, ["routed:reply"]);
+}
+
+#[test]
+fn discord_records_carry_the_actor_id() {
+    let f = feed_with(&page(&[msg("30", "1", "hi")]));
+    let p = poll(&f, &opts(true, true), Some(state(10)));
+    assert_eq!(p.records[0].actor_id, "1");
+}
+
+#[test]
+fn a_stranger_with_the_bots_username_and_another_id_is_not_self() {
+    // Master matched Discord by ID only. A different account that happens to use the
+    // bot's username must still be mailed.
+    let m = r#"[{"id":"30","type":0,"timestamp":"t","content":"hi","author":{"id":"99","username":"bot","global_name":null},"mentions":[],"attachments":[],"embeds":[]}]"#;
+    let f = feed_with(m);
+    let p = poll(&f, &opts(true, true), Some(state(10)));
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].actor_id, "99");
 }
 
 fn with_reaction_json(reaction: &str) -> String {

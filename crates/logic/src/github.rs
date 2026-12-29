@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GithubSource, LabelRouting};
-use crate::feed::{get_json, FeedClient, Identity, Poll, PollError};
+use crate::feed::{get_json, FeedClient, Poll, PollError};
+use crate::identity::Selves;
 use crate::record::{truncate, Kind, NewRecord, Src, UNTRUSTED_AUTHOR};
 use crate::time::{epoch, iso};
 
@@ -50,10 +51,28 @@ pub struct GithubState {
     pub heads: BTreeMap<u64, String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub(crate) struct User {
+    /// GitHub's numeric user ID. Absent on some fixtures; then matching falls back to login.
+    #[serde(default, deserialize_with = "id_string")]
+    pub(crate) id: String,
     #[serde(default)]
     pub(crate) login: String,
+}
+
+/// GitHub IDs arrive as numbers; Discord-style strings are accepted too.
+fn id_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<Id>::deserialize(deserializer)? {
+        Some(Id::Num(n)) => n.to_string(),
+        Some(Id::Str(s)) => s,
+        None => String::new(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -206,37 +225,36 @@ pub(crate) fn newer(candidate: &str, reference: &str) -> bool {
 
 pub(crate) struct Ctx<'a> {
     pub(crate) repo: &'a str,
-    pub(crate) bot: &'a str,
+    selves: Selves,
     skip_self: bool,
-    mention: String,
+    mentions: Vec<String>,
     review_label: Option<&'a str>,
     labels: Option<&'a LabelRouting>,
     pub(crate) mine_numbers: Vec<u64>,
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(
-        repo: &'a str,
-        me: &'a Identity,
-        opts: &'a GithubSource,
-        mine_numbers: Vec<u64>,
-    ) -> Self {
-        let bot = me.login.as_str();
-        let slug = bot.strip_suffix("[bot]").unwrap_or(bot);
+    pub(crate) fn new(repo: &'a str, selves: Selves, opts: &'a GithubSource, mine_numbers: Vec<u64>) -> Self {
+        let mentions = selves.github_mentions();
         Ctx {
             repo,
-            bot,
+            selves,
             skip_self: opts.skip_self,
-            mention: format!("@{slug}").to_lowercase(),
+            mentions,
             review_label: opts.review_label.as_deref(),
             labels: opts.labels.as_ref(),
             mine_numbers,
         }
     }
 
-    /// Whether nothing by `login` is to be mailed (the bot's own doing, with `skip_self`).
-    pub(crate) fn skips(&self, login: &str) -> bool {
-        self.skip_self && login == self.bot
+    /// Whether `user` is one of the agent's GitHub accounts.
+    pub(crate) fn is_self(&self, user: &User) -> bool {
+        self.selves.is_user(&user.id, &user.login)
+    }
+
+    /// Whether nothing by this user is to be mailed (the agent's own doing, with `skip_self`).
+    pub(crate) fn skips_user(&self, user: &User) -> bool {
+        self.skip_self && self.is_self(user)
     }
 
     /// Whether text by `login` may address the agent: GitHub reports the author as an owner,
@@ -269,21 +287,32 @@ impl<'a> Ctx<'a> {
     }
 
     fn mentions_me(&self, body: &Option<String>) -> bool {
-        body.as_deref()
-            .is_some_and(|b| b.to_lowercase().contains(&self.mention))
+        body.as_deref().is_some_and(|b| {
+            let haystack = b.to_lowercase();
+            self.mentions.iter().any(|m| haystack.contains(m))
+        })
     }
 
     fn has_review_label(&self, name: &str) -> bool {
         self.review_label == Some(name)
     }
 
-    pub(crate) fn record(&self, kind: Kind, id: String, ts: &str, actor: &str, number: u64) -> NewRecord {
+    pub(crate) fn record(
+        &self,
+        kind: Kind,
+        id: String,
+        ts: &str,
+        actor: &str,
+        actor_id: &str,
+        number: u64,
+    ) -> NewRecord {
         NewRecord {
             src: Src::Github,
             kind,
             id: format!("gh:{}:{id}", self.repo),
             ts: ts.to_string(),
             actor: actor.to_string(),
+            actor_id: actor_id.to_string(),
             reference: format!("{}#{number}", self.repo),
             title: String::new(),
             body: String::new(),
@@ -301,6 +330,7 @@ pub(crate) fn issue_comment_record(ctx: &Ctx, c: &Comment, number: u64) -> NewRe
         format!("issue_comment:{}", c.id),
         &c.created_at,
         &c.user.login,
+        &c.user.id,
         number,
     );
     r.body = excerpt(&c.body);
@@ -317,6 +347,7 @@ pub(crate) fn review_comment_record(ctx: &Ctx, c: &Comment, number: u64) -> NewR
         format!("review_comment:{}", c.id),
         &c.created_at,
         &c.user.login,
+        &c.user.id,
         number,
     );
     r.body = excerpt(&c.body);
@@ -327,18 +358,19 @@ pub(crate) fn review_comment_record(ctx: &Ctx, c: &Comment, number: u64) -> NewR
 }
 
 /// The record for a review (submitted at `submitted`) of pull request `number` by `author`.
-pub(crate) fn review_record(ctx: &Ctx, v: &Review, submitted: &str, number: u64, author: &str) -> NewRecord {
+pub(crate) fn review_record(ctx: &Ctx, v: &Review, submitted: &str, number: u64, author: &User) -> NewRecord {
     let mut r = ctx.record(
         Kind::Review,
         format!("review:{}", v.id),
         submitted,
         &v.user.login,
+        &v.user.id,
         number,
     );
     r.title = v.state.clone();
     r.body = excerpt(&v.body);
     r.url = v.html_url.clone();
-    let mine = author == ctx.bot;
+    let mine = ctx.is_self(author);
     ctx.address(&mut r, &v.user.login, &v.author_association, &v.body, mine);
     r
 }
@@ -347,11 +379,19 @@ impl Event {
     pub(crate) fn actor_login(&self) -> &str {
         self.actor.as_ref().map_or("", |a| a.login.as_str())
     }
+
+    pub(crate) fn actor_id(&self) -> &str {
+        self.actor.as_ref().map_or("", |a| a.id.as_str())
+    }
+
+    pub(crate) fn actor_user(&self) -> User {
+        self.actor.clone().unwrap_or_default()
+    }
 }
 
 /// The record for an event on item `number` (at `url`, opened by `author`); `None` for
 /// event kinds that are not mailed.
-pub(crate) fn event_record(ctx: &Ctx, e: &Event, number: u64, url: &str, author: &str) -> Option<NewRecord> {
+pub(crate) fn event_record(ctx: &Ctx, e: &Event, number: u64, url: &str, author: &User) -> Option<NewRecord> {
     if !EVENT_KINDS.contains(&e.event.as_str()) {
         return None;
     }
@@ -368,14 +408,15 @@ pub(crate) fn event_record(ctx: &Ctx, e: &Event, number: u64, url: &str, author:
         format!("event:{}", e.id),
         &e.created_at,
         actor,
+        e.actor_id(),
         number,
     );
     r.title = title;
     r.url = url.to_string();
-    let routed_assigned = e.event == "assigned" && e.assignee.as_ref().is_some_and(|a| a.login == ctx.bot);
+    let routed_assigned = e.event == "assigned" && e.assignee.as_ref().is_some_and(|a| ctx.is_self(a));
     let routed_review = match e.event.as_str() {
         "labeled" => e.label.as_ref().is_some_and(|l| ctx.has_review_label(&l.name)),
-        "review_requested" => e.requested_reviewer.as_ref().is_some_and(|u| u.login == ctx.bot),
+        "review_requested" => e.requested_reviewer.as_ref().is_some_and(|u| ctx.is_self(u)),
         _ => false,
     };
     if routed_assigned {
@@ -384,7 +425,7 @@ pub(crate) fn event_record(ctx: &Ctx, e: &Event, number: u64, url: &str, author:
     if routed_review {
         r.tags.push("routed:review".to_string());
     }
-    if author == ctx.bot {
+    if ctx.is_self(author) {
         r.tags.push("mine".to_string());
     }
     Some(r)
@@ -433,21 +474,25 @@ pub(crate) async fn head_record(
             break;
         }
     }
-    let login = |p: &Push| p.actor.as_ref().map_or(String::new(), |a| a.login.clone());
-    let push = match span.iter().find(|p| !ctx.skips(&login(p))) {
+    let user = |p: &Push| p.actor.clone().unwrap_or_default();
+    let push = match span.iter().find(|p| !ctx.skips_user(&user(p))) {
         Some(p) => Some(*p),
         None if span.is_empty() => None,
         None => return None,
     };
-    let (id, ts, actor) = match push {
-        Some(p) if !p.timestamp.is_empty() => (p.id.to_string(), p.timestamp.as_str(), login(p)),
-        _ => (old.to_string(), updated_at, String::new()),
+    let (id, ts, actor, actor_id) = match push {
+        Some(p) if !p.timestamp.is_empty() => {
+            let u = user(p);
+            (p.id.to_string(), p.timestamp.as_str(), u.login, u.id)
+        }
+        _ => (old.to_string(), updated_at, String::new(), String::new()),
     };
     let mut r = ctx.record(
         Kind::Event,
         format!("head:{number}:{}:{id}", head.sha),
         ts,
         &actor,
+        &actor_id,
         number,
     );
     r.title = format!("head moved to {}", truncate(&head.sha, 7, ""));
@@ -471,6 +516,7 @@ pub(crate) fn gap_record(repo: &str, list: &str, now_epoch: i64) -> NewRecord {
         id: format!("gh:gap:{repo}:{list}:{now_epoch}"),
         ts: iso(now_epoch),
         actor: String::new(),
+        actor_id: String::new(),
         reference: repo.to_string(),
         title: format!("{list} of {repo} may have skipped items"),
         body: format!(
@@ -542,7 +588,7 @@ fn tag_claimed(records: &mut [NewRecord], claimed: &[u64]) {
 
 pub async fn poll_repo(
     feed: &impl FeedClient,
-    me: &Identity,
+    selves: &Selves,
     repo: &str,
     opts: &GithubSource,
     prev: Option<GithubState>,
@@ -614,15 +660,14 @@ pub async fn poll_repo(
     // Pull requests also appear in the issue list; they are handled from `pulls`.
     let issues: Vec<&Item> = issues.iter().filter(|i| i.pull_request.is_none()).collect();
 
-    let bot = me.login.as_str();
     let mine: Vec<u64> = issues
         .iter()
         .copied()
         .chain(pulls.iter())
-        .filter(|i| i.user.login == bot)
+        .filter(|i| selves.is_user(&i.user.id, &i.user.login))
         .map(|i| i.number)
         .collect();
-    let ctx = Ctx::new(repo, me, opts, mine);
+    let ctx = Ctx::new(repo, selves.clone(), opts, mine);
 
     let max_of = |it: &mut dyn Iterator<Item = u64>| it.max().unwrap_or(0);
     let seen_issue = max_of(&mut issues.iter().map(|i| i.number));
@@ -696,10 +741,10 @@ pub async fn poll_repo(
             records.push(gap_record(repo, list, now_epoch));
         }
     }
-    let skip = |login: &str| ctx.skips(login);
+    let skip = |user: &User| ctx.skips_user(user);
 
     for i in issues.iter().filter(|i| i.number > prev.last_issue_number) {
-        if skip(&i.user.login) {
+        if skip(&i.user) {
             continue;
         }
         let mut r = ctx.record(
@@ -707,12 +752,13 @@ pub async fn poll_repo(
             format!("issue:{}", i.number),
             &i.created_at,
             &i.user.login,
+            &i.user.id,
             i.number,
         );
         r.title = i.title.clone();
         r.body = excerpt(&i.body);
         r.url = i.html_url.clone();
-        if i.assignees.iter().any(|a| a.login == bot) {
+        if i.assignees.iter().any(|a| ctx.is_self(a)) {
             r.tags.push("routed:assigned".to_string());
         }
         ctx.address(&mut r, &i.user.login, &i.author_association, &i.body, false);
@@ -720,7 +766,7 @@ pub async fn poll_repo(
     }
 
     for p in pulls.iter().filter(|p| p.number > prev.last_pr_number) {
-        if skip(&p.user.login) {
+        if skip(&p.user) {
             continue;
         }
         let mut r = ctx.record(
@@ -728,17 +774,18 @@ pub async fn poll_repo(
             format!("pr:{}", p.number),
             &p.created_at,
             &p.user.login,
+            &p.user.id,
             p.number,
         );
         r.title = p.title.clone();
         r.body = excerpt(&p.body);
         r.url = p.html_url.clone();
         if p.labels.iter().any(|l| ctx.has_review_label(&l.name))
-            || p.requested_reviewers.iter().any(|u| u.login == bot)
+            || p.requested_reviewers.iter().any(|u| ctx.is_self(u))
         {
             r.tags.push("routed:review".to_string());
         }
-        if p.assignees.iter().any(|a| a.login == bot) {
+        if p.assignees.iter().any(|a| ctx.is_self(a)) {
             r.tags.push("routed:assigned".to_string());
         }
         ctx.address(&mut r, &p.user.login, &p.author_association, &p.body, false);
@@ -749,7 +796,7 @@ pub async fn poll_repo(
         .iter()
         .filter(|c| c.id > prev.last_issue_comment_id)
     {
-        if skip(&c.user.login) {
+        if skip(&c.user) {
             continue;
         }
         let number = trailing_number(&c.issue_url).unwrap_or(0);
@@ -760,7 +807,7 @@ pub async fn poll_repo(
         .iter()
         .filter(|c| c.id > prev.last_review_comment_id)
     {
-        if skip(&c.user.login) {
+        if skip(&c.user) {
             continue;
         }
         let number = trailing_number(&c.pull_request_url).unwrap_or(0);
@@ -789,19 +836,19 @@ pub async fn poll_repo(
             let Some(submitted) = v.submitted_at.as_deref() else {
                 continue;
             };
-            if !newer(submitted, &prev.last_check_at) || skip(&v.user.login) {
+            if !newer(submitted, &prev.last_check_at) || skip(&v.user) {
                 continue;
             }
-            records.push(review_record(&ctx, v, submitted, p.number, &p.user.login));
+            records.push(review_record(&ctx, v, submitted, p.number, &p.user));
         }
     }
 
     for e in events.iter().filter(|e| e.id > prev.last_event_id) {
         let Some(issue) = &e.issue else { continue };
-        if skip(e.actor_login()) {
+        if ctx.skips_user(&e.actor_user()) {
             continue;
         }
-        if let Some(r) = event_record(&ctx, e, issue.number, &issue.html_url, &issue.user.login) {
+        if let Some(r) = event_record(&ctx, e, issue.number, &issue.html_url, &issue.user) {
             records.push(r);
         }
     }
